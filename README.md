@@ -6,13 +6,31 @@ This is a spike. It exists to try out how layered navigation looks and feels bef
 
 ## Controls
 
+### Moving around
+
 | Input | Action |
 | --- | --- |
-| Two-finger scroll | Pan the canvas in any direction |
-| Pinch out / in | Dive to the next layer back / pull out to the previous one. Layers snap with a haptic tick; a small pinch springs back |
-| Click a layer on the right edge | Jump to that layer |
-| Click and drag a pane | Move it on its layer |
+| Two-finger scroll | Pan the canvas in any direction. Far layers move less than near ones |
+| Pinch out / in | Dive to the next layer back / pull out to the previous one. Layers snap with a haptic tick; a short pinch springs back |
+| Click a layer in the list on the right edge | Jump to that layer |
+| Double-click a pane on another layer | Switch to its layer and put it on top there |
+
+### Arranging panes
+
+| Input | Action |
+| --- | --- |
+| Click and drag a pane | Move it on its layer and put it on top |
+| Drag a pane to the right edge | The layer list breaks out into drop boxes. Drop on a box to send the pane to that layer at the position it had before the drag. Dropping on the current layer's box puts it back |
 | Two-finger click (right-click) a pane | Open a menu: bring forward, send backward, bring to front, send to back |
+
+### Finding off-screen panes
+
+A pane on the current layer that leaves the view leaves a marker on the window edge: a bar along the side it went off, or a dot in a corner. Markers that would overlap merge into one. As you pan or change layers, markers slide along the edge instead of popping in and out.
+
+| Input | Action |
+| --- | --- |
+| Move the cursor near a marker | The marker grows into a box with its panes minified inside |
+| Click a pane in that box, or the marker | Fly to that pane |
 
 ## Build
 
@@ -28,8 +46,9 @@ Dependencies build optimized even in dev builds, because unoptimized GPUI cannot
 
 ## Layout
 
-- `src/scene.rs`: the model. Panes, layers, the camera, projection, pinch snapping, and hit testing. No GPUI types.
-- `src/main.rs`: the GPUI view. Input handling, rendering, the context menu, and the layer list.
+- `src/scene.rs`: the model. Panes, layers, the camera, projection, pinch snapping, hit testing, and where edge markers go and how they group. No GPUI types.
+- `src/markers.rs`: edge markers as sprites that travel along the window border. No GPUI types.
+- `src/main.rs`: the GPUI view. Input handling, rendering, the context menu, the layer list and dock, and the marker boxes.
 - `src/seed.rs`: the starting scene.
 - `src/haptics.rs`: the trackpad tick on a layer snap (macOS).
 
