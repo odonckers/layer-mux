@@ -325,15 +325,25 @@ impl LayerCanvas {
         cx.notify();
     }
 
+    /// The canvas holds still while the context menu is open, like a native
+    /// menu. macOS sends zero-delta scroll events as two fingers land on and
+    /// lift off the trackpad, which a two-finger click does, so closing the
+    /// menu on scroll closed it right after it opened.
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            return;
+        }
         let d = v(ev.delta.pixel_delta(px(16.0)));
         self.scene.camera.pan_by(d);
-        self.menu = None;
         cx.notify();
     }
 
     fn on_pinch(&mut self, ev: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
         let cam = &mut self.scene.camera;
+        if self.menu.is_some() {
+            cam.pinch_cancelled();
+            return;
+        }
         let snapped = match ev.phase {
             TouchPhase::Started | TouchPhase::Moved => cam.pinch_moved(ev.delta),
             TouchPhase::Ended => cam.pinch_ended(),
@@ -345,7 +355,6 @@ impl LayerCanvas {
         if snapped {
             haptics::snap();
         }
-        self.menu = None;
         cx.notify();
     }
 
