@@ -53,6 +53,15 @@ const SIDE_PULL: f32 = 0.3;
 /// is better by more than this many world units, so gathering a gathered
 /// layer again does not shuffle near-equal spots.
 const STAY_PULL: f32 = 40.0;
+/// How far, in world units, the view center may pan past the outermost pane
+/// on the camera's layer before the rubber band starts to resist.
+const PAN_MARGIN: f32 = 80.0;
+/// Overscroll at which panning moves at half speed. Smaller is a stiffer band
+/// that stops sooner; larger lets the view stretch further past the edge.
+const RUBBER_BAND: f32 = 90.0;
+/// How fast an over-panned view springs back inside the edge (1/s). It pulls
+/// even mid-swipe, so it also caps how far a hard flick can stretch.
+const BOUNCE_EASE: f32 = 9.0;
 /// Overlap smaller than this is float noise from panes that only touch.
 const TOUCH_EPS: f32 = 0.01;
 /// Gap error below which two panes count as resting against each other.
@@ -256,10 +265,24 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// Manual pan by a screen delta on the camera's own layer, where scale is 1.
-    pub fn pan_by(&mut self, delta: Vec2) {
+    /// Manual pan by a screen delta on the camera's own layer, where scale is
+    /// 1. Past `bounds` each step gives less, like a stretched rubber band.
+    fn pan_within(&mut self, delta: Vec2, bounds: Rect) {
+        let axis = |pan: f32, step: f32, lo: f32, hi: f32| {
+            let over = (lo - pan).max(pan - hi).max(0.0);
+            let outward = (step < 0.0 && pan < lo) || (step > 0.0 && pan > hi);
+            if outward {
+                step / (1.0 + over / RUBBER_BAND)
+            } else {
+                step
+            }
+        };
+        let step = Vec2::new(
+            axis(self.pan.x, -delta.x, bounds.min.x, bounds.max.x),
+            axis(self.pan.y, -delta.y, bounds.min.y, bounds.max.y),
+        );
         self.pan_target = None;
-        self.pan = self.pan - delta;
+        self.pan = self.pan + step;
     }
 
     /// The depth the camera is easing toward: the resting layer, nudged by an
@@ -585,6 +608,33 @@ impl Scene {
         self.raise(id);
     }
 
+    /// Where the view center may rest on the camera's layer: the box around
+    /// its panes, `PAN_MARGIN` wider each way.
+    pub fn pan_bounds(&self) -> Rect {
+        let rects: Vec<Rect> = self
+            .panes
+            .iter()
+            .filter(|p| p.layer == self.camera.layer)
+            .map(Pane::rect)
+            .collect();
+        let b = bounds(&rects).unwrap_or(Rect {
+            min: LAYER_ANCHOR,
+            max: LAYER_ANCHOR,
+        });
+        let m = Vec2::new(PAN_MARGIN, PAN_MARGIN);
+        Rect {
+            min: b.min - m,
+            max: b.max + m,
+        }
+    }
+
+    /// Manual pan by a screen delta. Past the edge of the camera layer's
+    /// panes it stretches like a rubber band, and `tick` springs it back.
+    pub fn pan_by(&mut self, delta: Vec2) {
+        let bounds = self.pan_bounds();
+        self.camera.pan_within(delta, bounds);
+    }
+
     pub fn tick(&mut self, dt: f32) -> bool {
         let goal = self.camera.goal();
         let mut moving = ease(&mut self.camera.z, goal, dt, CAMERA_EASE);
@@ -596,6 +646,15 @@ impl Scene {
                 cam.pan_target = None;
             }
             moving |= gliding;
+        } else {
+            let b = self.pan_bounds();
+            let cam = &mut self.camera;
+            let home = Vec2::new(
+                cam.pan.x.clamp(b.min.x, b.max.x),
+                cam.pan.y.clamp(b.min.y, b.max.y),
+            );
+            moving |= ease(&mut cam.pan.x, home.x, dt, BOUNCE_EASE)
+                | ease(&mut cam.pan.y, home.y, dt, BOUNCE_EASE);
         }
         for pane in &mut self.panes {
             moving |= ease(&mut pane.z, pane.layer as f32, dt, PANE_EASE);
@@ -1554,6 +1613,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn panning_inside_the_layer_moves_one_to_one() {
+        let mut scene = crate::seed::scene();
+        scene.pan_by(Vec2::new(30.0, -20.0));
+        assert_eq!(scene.camera.pan, Vec2::new(-30.0, 20.0));
+    }
+
+    #[test]
+    fn panning_past_the_edge_stretches_less_the_further_it_goes() {
+        let mut scene = crate::seed::scene();
+        let edge = scene.pan_bounds().max.x;
+        let mut steps = Vec::new();
+        for _ in 0..40 {
+            let before = scene.camera.pan.x;
+            scene.pan_by(Vec2::new(-50.0, 0.0));
+            steps.push(scene.camera.pan.x - before);
+        }
+        let over = scene.camera.pan.x - edge;
+        assert!(over > 0.0, "it does stretch past the edge");
+        assert!(over < 1000.0, "but far less than the 2000 swiped: {over}");
+        assert!(steps.last() < steps.first(), "each step gives less");
+    }
+
+    #[test]
+    fn an_over_panned_view_bounces_back_inside_the_edge() {
+        let mut scene = crate::seed::scene();
+        for _ in 0..20 {
+            scene.pan_by(Vec2::new(-80.0, 80.0));
+        }
+        let b = scene.pan_bounds();
+        assert!(scene.camera.pan.x > b.max.x && scene.camera.pan.y < b.min.y);
+        for _ in 0..240 {
+            scene.tick(1.0 / 120.0);
+        }
+        assert_eq!(scene.camera.pan, Vec2::new(b.max.x, b.min.y));
     }
 
     #[test]

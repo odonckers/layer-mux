@@ -421,6 +421,8 @@ struct LayerCanvas {
     meter: FrameMeter,
     /// `LAYER_MUX_BENCH=1`: animate continuously and log frame rate to stderr.
     bench: bool,
+    /// Bench mode's running count, which drives its pan and layer steps.
+    bench_clock: f32,
     /// Peek progress (0..1] per off-screen pane id, for panes being previewed.
     peeks: HashMap<usize, f32>,
     /// Layer dock breakout progress, 0 (gauge) to 1 (drop boxes).
@@ -759,7 +761,7 @@ impl LayerCanvas {
             return;
         }
         let d = v(ev.delta.pixel_delta(px(16.0)));
-        self.scene.camera.pan_by(d);
+        self.scene.pan_by(d);
         cx.notify();
     }
 
@@ -1519,11 +1521,16 @@ impl LayerCanvas {
     }
 
     /// Bench mode: pan steadily and bounce the camera through every layer.
+    /// The pan sweeps side to side inside the layer's edges, since the rubber
+    /// band would hold a steady drift at the edge.
     fn drive_bench(&mut self, settled: bool) {
-        self.scene.camera.pan.x += 1.5;
+        self.bench_clock += 1.5;
+        let b = self.scene.pan_bounds();
+        let sweep = (self.bench_clock / 400.0).sin() * 0.5 + 0.5;
+        self.scene.camera.pan.x = b.min.x + (b.max.x - b.min.x) * sweep;
         if settled {
             let cam = &mut self.scene.camera;
-            let dir = if (cam.pan.x as i64 / 600) % 2 == 0 {
+            let dir = if (self.bench_clock as i64 / 600) % 2 == 0 {
                 1
             } else {
                 -1
@@ -1775,6 +1782,7 @@ fn main() {
                     homing: None,
                     meter: FrameMeter::new(),
                     bench,
+                    bench_clock: 0.0,
                     peeks: HashMap::new(),
                     sprites: Sprites::default(),
                     dock: 0.0,

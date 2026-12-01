@@ -10,7 +10,7 @@ This is a spike. It exists to try out how layered navigation looks and feels bef
 
 | Input | Action |
 | --- | --- |
-| Two-finger scroll | Pan the canvas in any direction. Far layers move less than near ones |
+| Two-finger scroll | Pan the canvas in any direction. Far layers move less than near ones. Past the outermost pane the pan stretches like a rubber band and springs back |
 | Pinch out / in | Dive to the next layer back / pull out to the previous one. Layers snap with a haptic tick; a short pinch springs back |
 | Click a layer in the list on the right edge | Jump to that layer |
 | Double-click a pane on another layer | Switch to its layer and put it on top there |
