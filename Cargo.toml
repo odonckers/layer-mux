@@ -1,0 +1,25 @@
+[package]
+name = "layer-mux"
+version = "0.1.0"
+edition = "2024"
+description = "A spatial, layered multiplexer canvas: blocks live on snappable depth layers you pan, pinch and rearrange."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Pinch gestures (PinchEvent) only exist on Zed's main branch, not the crates.io release.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "9a1128236c49bf49e3e866be655f129838ab6e7c" }
+# runtime_shaders: compile Metal shaders at launch, so building needs no Xcode Metal toolchain.
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "9a1128236c49bf49e3e866be655f129838ab6e7c", features = ["runtime_shaders", "font-kit"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Trackpad haptics when the camera snaps to a layer.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSHapticFeedback"] }
+
+# Unoptimized GPUI can't hold 120 fps. Optimize dependencies even in dev builds;
+# our own crate stays fast to compile.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,373 @@
+//! The canvas model: panes living on discrete depth layers, viewed by a camera
+//! that pans freely in x/y and snaps between layers in z.
+//!
+//! Everything here is plain math with no GPUI types, so an agent (or a test)
+//! can drive the scene without a window.
+
+pub const LAYER_COUNT: usize = 5;
+/// World-space distance between two adjacent layers.
+const LAYER_GAP: f32 = 700.0;
+/// Distance from the eye to the projection plane. Smaller means stronger perspective.
+const FOCAL: f32 = 900.0;
+/// Pinch distance (GPUI zoom delta) that commits one layer step.
+const PINCH_STEP: f32 = 0.28;
+/// Below this, a released pinch springs back instead of stepping.
+const PINCH_COMMIT: f32 = PINCH_STEP * 0.7;
+/// Pinch that moves nothing at all, so a stray pinch never nudges the stack.
+const PINCH_DEADZONE: f32 = 0.04;
+/// How far the camera leans toward the next layer just before it commits, in layers.
+/// The lean grows with the square of pinch progress: stiff at first, then giving.
+const PINCH_MAX_LEAN: f32 = 0.2;
+/// Ease rates (1/s). The camera snaps faster than panes slide between layers.
+const CAMERA_EASE: f32 = 26.0;
+const PANE_EASE: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+impl std::ops::Add for Vec2 {
+    type Output = Vec2;
+    fn add(self, o: Vec2) -> Vec2 {
+        Vec2::new(self.x + o.x, self.y + o.y)
+    }
+}
+
+impl std::ops::Sub for Vec2 {
+    type Output = Vec2;
+    fn sub(self, o: Vec2) -> Vec2 {
+        Vec2::new(self.x - o.x, self.y - o.y)
+    }
+}
+
+impl std::ops::Mul<f32> for Vec2 {
+    type Output = Vec2;
+    fn mul(self, s: f32) -> Vec2 {
+        Vec2::new(self.x * s, self.y * s)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Dim,
+    Green,
+    Cyan,
+    Amber,
+    Red,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pane {
+    pub id: usize,
+    pub title: String,
+    pub lines: Vec<(Tone, String)>,
+    /// Top-left corner in world units, on the pane's own layer.
+    pub origin: Vec2,
+    pub size: Vec2,
+    /// The layer the pane belongs to.
+    pub layer: usize,
+    /// Rendered depth in layers; eases toward `layer` so moves animate.
+    pub z: f32,
+}
+
+/// Where a pane lands on screen for the current camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Projection {
+    pub scale: f32,
+    pub alpha: f32,
+}
+
+impl Projection {
+    /// Panes the camera has flown past, or nearly so, can't be grabbed.
+    pub fn interactive(&self) -> bool {
+        self.alpha > 0.2 && self.scale <= 1.15
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Camera {
+    /// World point shown at the viewport center.
+    pub pan: Vec2,
+    /// The layer the camera rests on.
+    pub layer: usize,
+    /// Rendered depth in layers; eases toward `goal()`.
+    pub z: f32,
+    /// Unspent pinch delta of the gesture in progress.
+    pinch: f32,
+}
+
+impl Camera {
+    /// The depth the camera is easing toward: the resting layer, nudged by an
+    /// in-progress pinch so the canvas follows the fingers before it snaps.
+    pub fn goal(&self) -> f32 {
+        let max = (LAYER_COUNT - 1) as f32;
+        let progress =
+            ((self.pinch.abs() - PINCH_DEADZONE) / (PINCH_STEP - PINCH_DEADZONE)).clamp(0.0, 1.0);
+        let lean = self.pinch.signum() * PINCH_MAX_LEAN * progress * progress;
+        (self.layer as f32 + lean).clamp(-PINCH_MAX_LEAN, max + PINCH_MAX_LEAN)
+    }
+
+    /// Positive delta zooms in, which dives to the next layer back.
+    /// Returns whether the camera snapped to a different layer.
+    pub fn pinch_moved(&mut self, delta: f32) -> bool {
+        let before = self.layer;
+        self.pinch += delta;
+        while self.pinch >= PINCH_STEP {
+            self.pinch -= PINCH_STEP;
+            self.step(1);
+        }
+        while self.pinch <= -PINCH_STEP {
+            self.pinch += PINCH_STEP;
+            self.step(-1);
+        }
+        self.layer != before
+    }
+
+    /// Returns whether the camera snapped to a different layer.
+    pub fn pinch_ended(&mut self) -> bool {
+        let before = self.layer;
+        if self.pinch >= PINCH_COMMIT {
+            self.step(1);
+        } else if self.pinch <= -PINCH_COMMIT {
+            self.step(-1);
+        }
+        self.pinch = 0.0;
+        self.layer != before
+    }
+
+    /// The system took the gesture: spring back without stepping.
+    pub fn pinch_cancelled(&mut self) {
+        self.pinch = 0.0;
+    }
+
+    pub fn step(&mut self, dir: i32) {
+        self.layer = (self.layer as i32 + dir).clamp(0, LAYER_COUNT as i32 - 1) as usize;
+    }
+
+    /// Perspective for something at depth `z` (in layers).
+    pub fn project(&self, z: f32) -> Option<Projection> {
+        let dz = (z - self.z) * LAYER_GAP;
+        let denom = FOCAL + dz;
+        if denom < FOCAL * 0.2 {
+            return None;
+        }
+        let scale = FOCAL / denom;
+        let behind = dz.max(0.0) / LAYER_GAP;
+        let in_front = (-dz).max(0.0) / LAYER_GAP;
+        // Deeper layers dim; layers the camera passed fade out fast.
+        let alpha = 1.0 / (1.0 + 1.3 * behind) * (1.0 - in_front * 2.2).max(0.0);
+        (alpha > 0.01).then_some(Projection { scale, alpha })
+    }
+
+    /// World point on a plane with `scale` to screen offset from the viewport center.
+    pub fn to_screen(&self, world: Vec2, scale: f32) -> Vec2 {
+        (world - self.pan) * scale
+    }
+
+    /// Inverse of `to_screen`.
+    pub fn to_world(&self, screen: Vec2, scale: f32) -> Vec2 {
+        screen * (1.0 / scale) + self.pan
+    }
+}
+
+/// Exponential ease of `value` toward `goal`; returns whether it is still moving.
+pub fn ease(value: &mut f32, goal: f32, dt: f32, rate: f32) -> bool {
+    let t = 1.0 - (-dt * rate).exp();
+    *value += (goal - *value) * t;
+    if (goal - *value).abs() < 0.0005 {
+        *value = goal;
+        false
+    } else {
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerMove {
+    Forward,
+    Backward,
+    ToFront,
+    ToBack,
+}
+
+impl LayerMove {
+    pub fn target(self, layer: usize) -> usize {
+        match self {
+            LayerMove::Forward => layer.saturating_sub(1),
+            LayerMove::Backward => (layer + 1).min(LAYER_COUNT - 1),
+            LayerMove::ToFront => 0,
+            LayerMove::ToBack => LAYER_COUNT - 1,
+        }
+    }
+}
+
+pub struct Scene {
+    /// Draw order within a layer: later panes are on top.
+    pub panes: Vec<Pane>,
+    pub camera: Camera,
+}
+
+impl Scene {
+    /// Panes back to front, each with its projection, skipping invisible ones.
+    pub fn visible(&self) -> Vec<(&Pane, Projection)> {
+        let mut out: Vec<(&Pane, Projection)> = self
+            .panes
+            .iter()
+            .filter_map(|p| self.camera.project(p.z).map(|proj| (p, proj)))
+            .collect();
+        // Stable sort keeps vector order as the tiebreak within a layer.
+        out.sort_by(|a, b| b.0.z.total_cmp(&a.0.z));
+        out
+    }
+
+    /// The front-most interactive pane under a point (offset from viewport center).
+    pub fn hit(&self, screen: Vec2) -> Option<usize> {
+        self.visible()
+            .into_iter()
+            .rev()
+            .filter(|(_, proj)| proj.interactive())
+            .find(|(pane, proj)| {
+                let w = self.camera.to_world(screen, proj.scale);
+                w.x >= pane.origin.x
+                    && w.y >= pane.origin.y
+                    && w.x <= pane.origin.x + pane.size.x
+                    && w.y <= pane.origin.y + pane.size.y
+            })
+            .map(|(pane, _)| pane.id)
+    }
+
+    pub fn pane_mut(&mut self, id: usize) -> Option<&mut Pane> {
+        self.panes.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Put a pane on top of its layer's stack.
+    pub fn raise(&mut self, id: usize) {
+        if let Some(i) = self.panes.iter().position(|p| p.id == id) {
+            let pane = self.panes.remove(i);
+            self.panes.push(pane);
+        }
+    }
+
+    pub fn move_layer(&mut self, id: usize, mv: LayerMove) {
+        if let Some(pane) = self.pane_mut(id) {
+            pane.layer = mv.target(pane.layer);
+        }
+        self.raise(id);
+    }
+
+    /// Advance animations by `dt` seconds; returns whether anything still moves.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let goal = self.camera.goal();
+        let mut moving = ease(&mut self.camera.z, goal, dt, CAMERA_EASE);
+        for pane in &mut self.panes {
+            moving |= ease(&mut pane.z, pane.layer as f32, dt, PANE_EASE);
+        }
+        moving
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_layer_is_unscaled_and_deeper_layers_shrink_and_dim() {
+        let cam = Camera::default();
+        let here = cam.project(0.0).unwrap();
+        let back = cam.project(1.0).unwrap();
+        assert_eq!(here.scale, 1.0);
+        assert_eq!(here.alpha, 1.0);
+        assert!(back.scale < 1.0 && back.alpha < 1.0);
+    }
+
+    #[test]
+    fn layers_behind_the_camera_disappear() {
+        let cam = Camera {
+            layer: 2,
+            z: 2.0,
+            ..Default::default()
+        };
+        assert!(cam.project(1.0).is_none());
+    }
+
+    #[test]
+    fn a_small_pinch_springs_back_and_a_committed_one_steps_one_layer() {
+        let mut cam = Camera::default();
+        cam.pinch_moved(PINCH_STEP * 0.6);
+        cam.pinch_ended();
+        assert_eq!(cam.layer, 0);
+
+        cam.pinch_moved(PINCH_STEP * 0.8);
+        cam.pinch_ended();
+        assert_eq!(cam.layer, 1);
+    }
+
+    #[test]
+    fn the_camera_resists_the_start_of_a_pinch() {
+        let mut cam = Camera::default();
+        cam.pinch_moved(PINCH_DEADZONE);
+        assert_eq!(cam.goal(), 0.0);
+        cam.pinch_moved(PINCH_STEP * 0.5 - PINCH_DEADZONE);
+        let halfway = cam.goal();
+        cam.pinch_moved(PINCH_STEP * 0.45);
+        let nearly = cam.goal();
+        assert!(
+            halfway < PINCH_MAX_LEAN * 0.25,
+            "halfway leans only {halfway}"
+        );
+        assert!(nearly > halfway * 2.5, "lean accelerates toward the commit");
+    }
+
+    #[test]
+    fn a_long_pinch_walks_several_layers_and_stops_at_the_ends() {
+        let mut cam = Camera::default();
+        cam.pinch_moved(PINCH_STEP * 10.0);
+        cam.pinch_ended();
+        assert_eq!(cam.layer, LAYER_COUNT - 1);
+        cam.pinch_moved(-PINCH_STEP * 2.0);
+        cam.pinch_ended();
+        assert_eq!(cam.layer, LAYER_COUNT - 3);
+    }
+
+    #[test]
+    fn snaps_report_a_layer_change_but_not_a_clamp_at_the_end() {
+        let mut cam = Camera::default();
+        assert!(!cam.pinch_moved(PINCH_STEP * 0.5));
+        assert!(cam.pinch_moved(PINCH_STEP * 0.6));
+        assert!(!cam.pinch_ended());
+        assert!(!cam.pinch_moved(-PINCH_COMMIT * 0.5));
+        assert!(cam.pinch_moved(-PINCH_STEP));
+        assert!(!cam.pinch_moved(-PINCH_STEP), "already on layer 0");
+    }
+
+    #[test]
+    fn hit_prefers_the_front_pane_and_skips_passed_layers() {
+        let pane = |id, layer: usize| Pane {
+            id,
+            title: String::new(),
+            lines: vec![],
+            origin: Vec2::new(-50.0, -50.0),
+            size: Vec2::new(100.0, 100.0),
+            layer,
+            z: layer as f32,
+        };
+        let mut scene = Scene {
+            panes: vec![pane(0, 0), pane(1, 1)],
+            camera: Camera::default(),
+        };
+        assert_eq!(scene.hit(Vec2::default()), Some(0));
+
+        scene.camera.layer = 1;
+        scene.camera.z = 1.0;
+        assert_eq!(scene.hit(Vec2::default()), Some(1));
+    }
+}
