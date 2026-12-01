@@ -19,9 +19,22 @@ This is a spike. It exists to try out how layered navigation looks and feels bef
 
 | Input | Action |
 | --- | --- |
-| Click and drag a pane | Move it on its layer and put it on top |
+| Drag a pane's title bar | Move it on its layer and put it on top. Clicking the body only puts it on top |
+| Drag an edge or corner of a pane | Resize it. Panes have a minimum size |
+| Drag a pane on another layer from anywhere | Move it. Panes off the current layer have no resize edges, so they are easy to grab |
 | Drag a pane to the right edge | The layer list breaks out into drop boxes. Drop on a box to send the pane to that layer at the position it had before the drag. Dropping on the current layer's box puts it back |
 | Two-finger click (right-click) a pane | Open a menu: bring forward, send backward, bring to front, send to back |
+
+### Making panes
+
+A tray at the bottom center holds miniature windows. Each one is the window it makes.
+
+| Input | Action |
+| --- | --- |
+| Hover an item in the tray | It lifts |
+| Drag an item out of the tray | It grows into a full window as you pull it up, and a fresh copy rises into its slot. Release to place the window there |
+| Drag a new window to the right edge | The layer list breaks out into drop boxes. Drop on a box to put the window on that layer, centered in view |
+| Release a held item over the tray | It goes back into its slot |
 
 ### Finding off-screen panes
 
@@ -42,13 +55,13 @@ cargo run
 
 GPUI comes from Zed's main branch because trackpad pinch events are not in the crates.io release. Metal shaders compile at launch (`runtime_shaders`), so the Xcode Metal toolchain is not required.
 
-Dependencies build optimized even in dev builds, because unoptimized GPUI cannot hold 120 fps. To measure frame rate, run `LAYER_MUX_BENCH=1 cargo run`. The camera then animates on its own and prints fps once a second. The bottom-right corner always shows the last second's frame rate.
+Dependencies build optimized even in dev builds, because unoptimized GPUI cannot hold 120 fps. To measure frame rate, run `LAYER_MUX_BENCH=1 cargo run`. The camera then animates on its own and prints fps once a second. The top-right corner always shows the last second's frame rate.
 
 ## Layout
 
 - `src/scene.rs`: the model. Panes, layers, the camera, projection, pinch snapping, hit testing, and where edge markers go and how they group. No GPUI types.
 - `src/markers.rs`: edge markers as sprites that travel along the window border. No GPUI types.
-- `src/main.rs`: the GPUI view. Input handling, rendering, the context menu, the layer list and dock, and the marker boxes.
+- `src/main.rs`: the GPUI view. Input handling, rendering, the context menu, the layer list and dock, the bottom tray, and the marker boxes.
 - `src/seed.rs`: the starting scene.
 - `src/haptics.rs`: the trackpad tick on a layer snap (macOS).
 
