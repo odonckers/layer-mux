@@ -79,6 +79,10 @@ pub struct Pane {
     pub layer: usize,
     /// Rendered depth in layers; eases toward `layer` so moves animate.
     pub z: f32,
+    /// Rendered origin; eases toward `origin` so a dropped pane glides into place.
+    pub shown: Vec2,
+    /// Extra rendered scale; eases toward 1 so a pane shrunk for a drop regrows.
+    pub shown_scale: f32,
 }
 
 /// Where a pane lands on screen for the current camera.
@@ -277,6 +281,25 @@ impl Scene {
         }
     }
 
+    /// Put a pane on `layer` at `origin`, on top of that layer's stack. It
+    /// animates there from where it is drawn now: `shown` origin at `shown_scale`.
+    pub fn send_to_layer(
+        &mut self,
+        id: usize,
+        layer: usize,
+        origin: Vec2,
+        shown: Vec2,
+        shown_scale: f32,
+    ) {
+        if let Some(pane) = self.pane_mut(id) {
+            pane.layer = layer.min(LAYER_COUNT - 1);
+            pane.origin = origin;
+            pane.shown = shown;
+            pane.shown_scale = shown_scale;
+        }
+        self.raise(id);
+    }
+
     pub fn move_layer(&mut self, id: usize, mv: LayerMove) {
         if let Some(pane) = self.pane_mut(id) {
             pane.layer = mv.target(pane.layer);
@@ -309,6 +332,9 @@ impl Scene {
         }
         for pane in &mut self.panes {
             moving |= ease(&mut pane.z, pane.layer as f32, dt, PANE_EASE);
+            moving |= ease(&mut pane.shown.x, pane.origin.x, dt, PANE_EASE);
+            moving |= ease(&mut pane.shown.y, pane.origin.y, dt, PANE_EASE);
+            moving |= ease(&mut pane.shown_scale, 1.0, dt, PANE_EASE);
         }
         moving
     }
@@ -536,6 +562,8 @@ mod tests {
             size: Vec2::new(100.0, 100.0),
             layer: LAYER_COUNT - 1,
             z: (LAYER_COUNT - 1) as f32,
+            shown: Vec2::new(-50.0, -50.0),
+            shown_scale: 1.0,
         };
         let scene = Scene {
             panes: vec![deep],
@@ -543,6 +571,37 @@ mod tests {
         };
         assert_eq!(scene.hit(Vec2::default()), None);
         assert_eq!(scene.hit_visible(Vec2::default()), Some(7));
+    }
+
+    #[test]
+    fn sending_a_pane_to_a_layer_places_it_on_top_there() {
+        let mut scene = crate::seed::scene();
+        let id = scene.panes[0].id;
+        scene.send_to_layer(id, 3, Vec2::new(12.0, 34.0), Vec2::new(500.0, 0.0), 0.35);
+        let last = scene.panes.last().unwrap();
+        assert_eq!(
+            (last.id, last.layer, last.origin),
+            (id, 3, Vec2::new(12.0, 34.0))
+        );
+    }
+
+    #[test]
+    fn a_dropped_pane_glides_from_where_it_was_dropped() {
+        let mut scene = crate::seed::scene();
+        let id = scene.panes[0].id;
+        let (to, from) = (Vec2::new(12.0, 34.0), Vec2::new(500.0, 0.0));
+        scene.send_to_layer(id, 3, to, from, 0.35);
+        scene.tick(1.0 / 120.0);
+        let pane = scene.panes.iter().find(|p| p.id == id).unwrap();
+        assert!(
+            pane.shown.x > 400.0 && pane.shown_scale < 0.5,
+            "starts at the drop"
+        );
+        for _ in 0..240 {
+            scene.tick(1.0 / 120.0);
+        }
+        let pane = scene.panes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!((pane.shown, pane.shown_scale, pane.z), (to, 1.0, 3.0));
     }
 
     #[test]
@@ -638,6 +697,8 @@ mod tests {
             size: Vec2::new(100.0, 100.0),
             layer,
             z: layer as f32,
+            shown: Vec2::new(-50.0, -50.0),
+            shown_scale: 1.0,
         };
         let mut scene = Scene {
             panes: vec![pane(0, 0), pane(1, 1)],

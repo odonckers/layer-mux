@@ -17,6 +17,14 @@ use scene::{
 const MONO: &str = "Menlo";
 const MENU_WIDTH: f32 = 200.0;
 const MENU_ITEM_HEIGHT: f32 = 26.0;
+/// A drag this close to the right edge breaks the layer gauge out into drop boxes.
+const DOCK_REACH: f32 = 240.0;
+const DOCK_WIDTH: f32 = 170.0;
+const DOCK_GAP: f32 = 10.0;
+const DOCK_EASE: f32 = 18.0;
+/// Dragged pane scale near the dock, and over one of its boxes.
+const DOCK_NEAR_SHRINK: f32 = 0.75;
+const DOCK_SHRINK: f32 = 0.35;
 /// Edge markers sit this far inside the window edge.
 const MARKER_INSET: f32 = 6.0;
 /// The cursor starts pulling a peek preview in from this far from a marker.
@@ -31,6 +39,53 @@ struct Drag {
     pane: usize,
     /// Grab point relative to the pane origin, in world units.
     grab: Vec2,
+    /// Where the pane was when the drag began; a dock drop puts it back here.
+    start: Vec2,
+    /// The dock box under the cursor, if any.
+    over: Option<usize>,
+}
+
+/// Screen rects of the layer dock's boxes at breakout progress `t`: at 0 they
+/// sit where the layer gauge's rows are, at 1 they are full drop targets.
+fn dock_rects(viewport: Vec2, t: f32) -> [Rect; LAYER_COUNT] {
+    let n = LAYER_COUNT as f32;
+    let stack = |w: f32, h: f32, gap: f32, right: f32| {
+        let top = viewport.y / 2.0 - (n * h + (n - 1.0) * gap) / 2.0;
+        let left = viewport.x - right - w;
+        move |i: usize| Vec2::new(left, top + i as f32 * (h + gap))
+    };
+    let (sw, sh) = (70.0, 24.0);
+    let (fw, fh) = (DOCK_WIDTH, ((viewport.y - 140.0) / n - DOCK_GAP).min(96.0));
+    let from = stack(sw, sh, 2.0, 8.0);
+    let to = stack(fw, fh, DOCK_GAP, 16.0);
+    std::array::from_fn(|i| {
+        let min = from(i) + (to(i) - from(i)) * t;
+        let size = Vec2::new(sw + (fw - sw) * t, sh + (fh - sh) * t);
+        Rect {
+            min,
+            max: min + size,
+        }
+    })
+}
+
+/// The dock box a cursor at `p` drops onto. The whole dock column counts,
+/// including the gaps between boxes and the strip out to the window edge, and
+/// picks the nearest box, so the target never flickers off between boxes.
+fn dock_target(viewport: Vec2, t: f32, p: Vec2) -> Option<usize> {
+    let rects = dock_rects(viewport, t);
+    let column = Rect {
+        min: Vec2::new(rects[0].min.x, rects[0].min.y - DOCK_GAP / 2.0),
+        max: Vec2::new(viewport.x, rects[LAYER_COUNT - 1].max.y + DOCK_GAP / 2.0),
+    };
+    if !contains(&column, p) {
+        return None;
+    }
+    let off = |r: &Rect| (p.y - (r.min.y + r.max.y) / 2.0).abs();
+    (0..LAYER_COUNT).min_by(|&a, &b| off(&rects[a]).total_cmp(&off(&rects[b])))
+}
+
+fn contains(r: &Rect, p: Vec2) -> bool {
+    p.x >= r.min.x && p.y >= r.min.y && p.x <= r.max.x && p.y <= r.max.y
 }
 
 struct ContextMenu {
@@ -108,6 +163,10 @@ struct LayerCanvas {
     bench: bool,
     /// Peek progress (0..1] per off-screen pane id, for panes being previewed.
     peeks: HashMap<usize, f32>,
+    /// Layer dock breakout progress, 0 (gauge) to 1 (drop boxes).
+    dock: f32,
+    /// Scale applied to the dragged pane; below 1 while over the dock.
+    shrink: f32,
 }
 
 /// A pane that is leaving or out of view, and its edge marker.
@@ -179,7 +238,12 @@ impl LayerCanvas {
         let pane = self.scene.panes.iter().find(|p| p.id == id).unwrap();
         let scale = self.scene.camera.project(pane.z).map_or(1.0, |p| p.scale);
         let grab = self.scene.camera.to_world(screen, scale) - pane.origin;
-        self.drag = Some(Drag { pane: id, grab });
+        self.drag = Some(Drag {
+            pane: id,
+            grab,
+            start: pane.origin,
+            over: None,
+        });
         cx.notify();
     }
 
@@ -209,18 +273,48 @@ impl LayerCanvas {
         if edge < PEEK_RADIUS + MARKER_INSET || !self.peeks.is_empty() {
             cx.notify();
         }
-        let Some(drag) = &self.drag else { return };
+        let Some(drag) = &mut self.drag else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
             return;
         }
-        let screen = v(ev.position) - Self::center(window);
+        let c = Self::center(window);
+        let screen = at - c;
+        drag.over = (self.dock > 0.5)
+            .then(|| dock_target(c * 2.0, self.dock, at))
+            .flatten();
         let camera = self.scene.camera.clone();
         if let Some(pane) = self.scene.pane_mut(drag.pane) {
             let scale = camera.project(pane.z).map_or(1.0, |p| p.scale);
             pane.origin = camera.to_world(screen, scale) - drag.grab;
+            pane.shown = pane.origin;
             cx.notify();
         }
+    }
+
+    /// Dropping on the dock sends the pane to that layer at its pre-drag spot.
+    /// It glides there from exactly what was on screen at the drop: shrunk,
+    /// under the cursor, at the depth of the layer it left.
+    fn on_left_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else { return };
+        let shrink = std::mem::replace(&mut self.shrink, 1.0);
+        let Some(layer) = drag.over else {
+            cx.notify();
+            return;
+        };
+        let Some(pane) = self.scene.panes.iter().find(|p| p.id == drag.pane) else {
+            return;
+        };
+        let camera = &self.scene.camera;
+        let scale = camera.project(pane.z).map_or(1.0, |p| p.scale);
+        let c = Self::center(window);
+        let mouse = v(ev.position);
+        let drawn = c + camera.to_screen(pane.origin, scale);
+        let dropped = mouse + (drawn - mouse) * shrink;
+        let shown = camera.to_world(dropped - c, scale);
+        self.scene
+            .send_to_layer(drag.pane, layer, drag.start, shown, shrink);
+        cx.notify();
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -313,7 +407,7 @@ impl LayerCanvas {
             .into_iter()
             .filter(|(pane, _)| pane.layer == self.scene.camera.layer)
             .filter_map(|(pane, proj)| {
-                let min = c + self.scene.camera.to_screen(pane.origin, proj.scale);
+                let min = c + self.scene.camera.to_screen(pane.shown, proj.scale);
                 let screen = Rect {
                     min,
                     max: min + pane.size * proj.scale,
@@ -444,6 +538,56 @@ impl LayerCanvas {
                 .child(self.render_pane(pane, Vec2::default(), scale, peek * 0.95, true))
                 .into_any_element(),
         )
+    }
+
+    /// The layer gauge broken out into one drop box per layer.
+    fn render_dock(&self, viewport: Vec2) -> impl IntoElement {
+        let over = self.drag.as_ref().and_then(|d| d.over);
+        let current = self.scene.camera.layer;
+        let t = self.dock;
+        div()
+            .absolute()
+            .size_full()
+            .opacity(t)
+            .font_family(MONO)
+            .children(
+                dock_rects(viewport, t)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(layer, r)| {
+                        let hot = over == Some(layer);
+                        let count = self.scene.panes.iter().filter(|p| p.layer == layer).count();
+                        div()
+                            .absolute()
+                            .left(px(r.min.x))
+                            .top(px(r.min.y))
+                            .w(px(r.max.x - r.min.x))
+                            .h(px(r.max.y - r.min.y))
+                            .p(px(10.0 * t))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .rounded(px(8.0))
+                            .border(px(1.0))
+                            .when(!hot, |d| d.border_dashed())
+                            .border_color(if hot { rgb(0xe8e8e8) } else { rgb(0x4a4a4a) })
+                            .bg(Hsla::from(rgb(if hot { 0x1f1f1f } else { 0x0c0c0c }))
+                                .opacity(0.92))
+                            .text_color(if hot { rgb(0xffffff) } else { rgb(0xa0a0a0) })
+                            .child(
+                                div()
+                                    .text_size(px(16.0 * t.max(0.5)))
+                                    .child(format!("L{layer}")),
+                            )
+                            .child(div().text_size(px(10.0)).text_color(rgb(0x6e6e6e)).child(
+                                if layer == current {
+                                    format!("current · {count}")
+                                } else {
+                                    format!("{count} panes")
+                                },
+                            ))
+                    }),
+            )
     }
 
     /// Clickable layer list on the right edge.
@@ -591,9 +735,25 @@ impl Render for LayerCanvas {
             self.drive_bench(!moving);
         }
         let c = Self::center(window);
+        let dragged = self.drag.as_ref().map(|d| d.pane);
         let markers = self.markers(c);
-        let peeking = self.update_peeks(&markers, v(window.mouse_position()), dt);
-        if moving || peeking || self.bench {
+        let mouse = v(window.mouse_position());
+        let peeking = self.update_peeks(&markers, mouse, dt);
+        let near_dock = self.drag.is_some() && mouse.x > c.x * 2.0 - DOCK_REACH;
+        let mut docking = ease(
+            &mut self.dock,
+            if near_dock { 1.0 } else { 0.0 },
+            dt,
+            DOCK_EASE,
+        );
+        let over_box = self.drag.as_ref().is_some_and(|d| d.over.is_some());
+        let shrink_goal = if over_box {
+            DOCK_SHRINK
+        } else {
+            1.0 - (1.0 - DOCK_NEAR_SHRINK) * self.dock
+        };
+        docking |= ease(&mut self.shrink, shrink_goal, dt, DOCK_EASE);
+        if moving || peeking || docking || self.bench {
             window.request_animation_frame();
         }
 
@@ -606,11 +766,7 @@ impl Render for LayerCanvas {
             .bg(rgb(0x000000))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                if this.drag.take().is_some() {
-                    cx.notify();
-                }
-            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_left_up))
             .on_mouse_move(cx.listener(Self::on_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_pinch(cx.listener(Self::on_pinch))
@@ -621,13 +777,35 @@ impl Render for LayerCanvas {
                 .absolute()
                 .size_full(),
             )
-            .children(self.scene.visible().into_iter().map(|(pane, proj)| {
-                let pos = c + self.scene.camera.to_screen(pane.origin, proj.scale);
-                self.render_pane(pane, pos, proj.scale, proj.alpha, false)
-            }))
+            .children(
+                self.scene
+                    .visible()
+                    .into_iter()
+                    .filter(|(pane, _)| Some(pane.id) != dragged)
+                    .map(|(pane, proj)| {
+                        let pos = c + self.scene.camera.to_screen(pane.shown, proj.scale);
+                        self.render_pane(pane, pos, proj.scale * pane.shown_scale, proj.alpha, false)
+                    }),
+            )
             .children(markers.iter().map(|m| self.render_edge_marker(m, cx)))
             .children(markers.iter().filter_map(|m| self.render_peek(m, c, cx)))
-            .child(self.render_depth_gauge(cx))
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .opacity(1.0 - self.dock)
+                    .child(self.render_depth_gauge(cx)),
+            )
+            .children((self.dock > 0.01).then(|| self.render_dock(c * 2.0)))
+            // The dragged pane draws above everything, shrinking toward the
+            // cursor while it is over the dock.
+            .children(self.scene.visible().into_iter().find(|(pane, _)| Some(pane.id) == dragged).map(
+                |(pane, proj)| {
+                    let pos = c + self.scene.camera.to_screen(pane.shown, proj.scale);
+                    let pos = mouse + (pos - mouse) * self.shrink;
+                    self.render_pane(pane, pos, proj.scale * self.shrink, proj.alpha, false)
+                },
+            ))
             .child(
                 div()
                     .absolute()
@@ -701,6 +879,8 @@ fn main() {
                     meter: FrameMeter::new(),
                     bench,
                     peeks: HashMap::new(),
+                    dock: 0.0,
+                    shrink: 1.0,
                 })
             },
         )
@@ -713,4 +893,22 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gap_between_dock_boxes_still_targets_the_nearest_box() {
+        let viewport = Vec2::new(1400.0, 900.0);
+        let rects = dock_rects(viewport, 1.0);
+        let x = (rects[1].min.x + rects[1].max.x) / 2.0;
+        let gap = Vec2::new(x, rects[1].max.y + DOCK_GAP * 0.4);
+        assert_eq!(dock_target(viewport, 1.0, gap), Some(1));
+        let edge_strip = Vec2::new(viewport.x - 2.0, (rects[3].min.y + rects[3].max.y) / 2.0);
+        assert_eq!(dock_target(viewport, 1.0, edge_strip), Some(3));
+        let left_of_dock = Vec2::new(rects[2].min.x - 20.0, rects[2].min.y);
+        assert_eq!(dock_target(viewport, 1.0, left_of_dock), None);
+    }
 }

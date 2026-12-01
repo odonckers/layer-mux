@@ -17,6 +17,8 @@ fn pane(
         size: Vec2::new(w, h),
         layer,
         z: layer as f32,
+        shown: Vec2::new(x, y),
+        shown_scale: 1.0,
     }
 }
 
