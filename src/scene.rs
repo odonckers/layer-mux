@@ -392,12 +392,64 @@ impl EdgeMarker {
         d.x.hypot(d.y)
     }
 
+    fn ends(&self) -> (Vec2, Vec2) {
+        match *self {
+            EdgeMarker::Bar { from, to, .. } => (from, to),
+            EdgeMarker::Dot { at, .. } => (at, at),
+        }
+    }
+
+    /// Shortest distance between two markers. Markers lie on the window edge,
+    /// so they never cross, and the nearest points include an endpoint.
+    pub fn gap(&self, other: &EdgeMarker) -> f32 {
+        let (a, b) = self.ends();
+        let (c, d) = other.ends();
+        [
+            self.distance(c),
+            self.distance(d),
+            other.distance(a),
+            other.distance(b),
+        ]
+        .into_iter()
+        .fold(f32::INFINITY, f32::min)
+    }
+
     pub fn midpoint(&self) -> Vec2 {
         match *self {
             EdgeMarker::Bar { from, to, .. } => (from + to) * 0.5,
             EdgeMarker::Dot { at, .. } => at,
         }
     }
+}
+
+/// Group markers that overlap or sit within `gap` of each other, directly or
+/// through a chain of neighbors. `markers` comes in priority order; each group
+/// lists its members in that order, so a group's first member leads it.
+pub fn cluster(markers: &[EdgeMarker], gap: f32) -> Vec<Vec<usize>> {
+    let mut group_of: Vec<Option<usize>> = vec![None; markers.len()];
+    let mut groups = Vec::new();
+    for start in 0..markers.len() {
+        if group_of[start].is_some() {
+            continue;
+        }
+        let id = groups.len();
+        group_of[start] = Some(id);
+        let mut members = vec![start];
+        let mut i = 0;
+        while i < members.len() {
+            let m = members[i];
+            for (j, slot) in group_of.iter_mut().enumerate() {
+                if slot.is_none() && markers[m].gap(&markers[j]) <= gap {
+                    *slot = Some(id);
+                    members.push(j);
+                }
+            }
+            i += 1;
+        }
+        members.sort_unstable();
+        groups.push(members);
+    }
+    groups
 }
 
 /// How far a pane extends past each side of `view` along one axis: positive
@@ -539,6 +591,27 @@ mod tests {
         let just_off = fade_at(1001.0).unwrap();
         assert!(leaving < just_off && just_off < 1.0);
         assert_eq!(fade_at(1100.0), Some(1.0));
+    }
+
+    #[test]
+    fn close_markers_group_behind_the_first_and_far_ones_stay_apart() {
+        let bar = |y0: f32, y1: f32| EdgeMarker::Bar {
+            from: Vec2::new(1000.0, y0),
+            to: Vec2::new(1000.0, y1),
+            dir: Vec2::new(1.0, 0.0),
+        };
+        // 0 and 2 touch only through 1; 3 is far down the edge.
+        let markers = [
+            bar(100.0, 200.0),
+            bar(205.0, 300.0),
+            bar(310.0, 400.0),
+            bar(700.0, 800.0),
+        ];
+        assert_eq!(cluster(&markers, 16.0), vec![vec![0, 1, 2], vec![3]]);
+        assert_eq!(
+            cluster(&markers, 4.0),
+            vec![vec![0], vec![1], vec![2], vec![3]]
+        );
     }
 
     #[test]

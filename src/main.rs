@@ -11,7 +11,7 @@ use gpui::{
     WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use scene::{
-    EdgeMarker, LAYER_COUNT, LayerMove, Marker, PANE_EASE, Rect, Scene, Tone, Vec2, ease,
+    EdgeMarker, LAYER_COUNT, LayerMove, Marker, PANE_EASE, Rect, Scene, Tone, Vec2, cluster, ease,
     edge_marker,
 };
 
@@ -36,6 +36,11 @@ const MARKER_INSET: f32 = 6.0;
 const PEEK_RADIUS: f32 = 35.0;
 /// Previews move at the same speed as panes gliding between layers.
 const PEEK_EASE: f32 = PANE_EASE;
+/// Markers closer than this merge into one group, led by the nearest pane.
+const MARKER_CLUSTER_GAP: f32 = 16.0;
+/// Largest each preview in a group of two or more is drawn, and their spacing.
+const PEEK_GROUP_MAX: Vec2 = Vec2::new(140.0, 90.0);
+const PEEK_GROUP_GAP: f32 = 8.0;
 /// Largest a peek preview is drawn.
 const PEEK_MAX: Vec2 = Vec2::new(200.0, 125.0);
 /// Preview scale at the start of its pop, growing to full as it snaps out.
@@ -178,6 +183,7 @@ struct LayerCanvas {
 }
 
 /// A pane that is leaving or out of view, and its edge marker.
+#[derive(Clone, Copy)]
 struct OffscreenPane {
     id: usize,
     marker: Marker,
@@ -414,14 +420,16 @@ impl LayerCanvas {
     }
 
     /// Markers for every pane on the current layer that is leaving or out of view.
-    /// The marker for the nearest pane on the current layer that is leaving
-    /// or out of view, if any.
-    fn markers(&self, c: Vec2) -> Vec<OffscreenPane> {
+    /// Markers for the panes on the current layer that are leaving or out of
+    /// view, grouped where they would overlap. Each group is nearest-first, so
+    /// its first pane is the one whose marker is drawn.
+    fn marker_groups(&self, c: Vec2) -> Vec<Vec<OffscreenPane>> {
         let view = Rect {
             min: Vec2::new(MARKER_INSET, MARKER_INSET),
             max: c * 2.0 - Vec2::new(MARKER_INSET, MARKER_INSET),
         };
-        self.scene
+        let mut offscreen: Vec<OffscreenPane> = self
+            .scene
             .visible()
             .into_iter()
             .filter(|(pane, _)| pane.layer == self.scene.camera.layer)
@@ -440,23 +448,125 @@ impl LayerCanvas {
                     distance: center.x.hypot(center.y),
                 })
             })
-            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .collect();
+        offscreen.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        let shapes: Vec<EdgeMarker> = offscreen.iter().map(|m| m.marker.shape).collect();
+        cluster(&shapes, MARKER_CLUSTER_GAP)
             .into_iter()
+            .map(|group| group.into_iter().map(|i| offscreen[i]).collect())
             .collect()
     }
 
-    /// Ease each pane's peek toward how close the cursor is to its marker.
-    /// Returns whether any peek is still moving.
-    fn update_peeks(&mut self, markers: &[OffscreenPane], mouse: Vec2, dt: f32) -> bool {
+    /// Where each preview of a group sits while it is `peek` of the way out:
+    /// lined up along the marker's edge, nearest the marker first.
+    fn peek_layout(&self, group: &[OffscreenPane], c: Vec2, peek: f32) -> Vec<(usize, Vec2, f32)> {
+        let lead = &group[0];
+        let dir = lead.marker.shape.dir();
+        let view_max = c * 2.0 - Vec2::new(MARKER_INSET, MARKER_INSET);
+        let max = if group.len() == 1 {
+            PEEK_MAX
+        } else {
+            PEEK_GROUP_MAX
+        };
+        let pop = PEEK_POP_FROM + (1.0 - PEEK_POP_FROM) * peek;
+        // How far the previews have slid in from behind the edge, in preview lengths.
+        let depth = -0.3 + peek * 0.3;
+        // Left and right edges (and corners) stack previews downward; top and
+        // bottom edges line them up across.
+        let vertical = dir.x != 0.0;
+        let along = |p: Vec2| if vertical { p.y } else { p.x };
+        let mut items: Vec<(usize, Vec2, f32, f32)> = group
+            .iter()
+            .filter_map(|m| {
+                let pane = self.scene.panes.iter().find(|p| p.id == m.id)?;
+                let scale = m
+                    .proj
+                    .scale
+                    .min(max.x / pane.size.x)
+                    .min(max.y / pane.size.y)
+                    * pop;
+                Some((
+                    m.id,
+                    pane.size * scale,
+                    scale,
+                    along(m.marker.shape.midpoint()),
+                ))
+            })
+            .collect();
+        items.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let total = items.iter().map(|i| along(i.1)).sum::<f32>()
+            + PEEK_GROUP_GAP * items.len().saturating_sub(1) as f32;
+        let hi = along(view_max);
+        let mut at = (along(lead.marker.shape.midpoint()) - total / 2.0)
+            .clamp(MARKER_INSET, (hi - total).max(MARKER_INSET));
+        let inward = |dir: f32, len: f32, max: f32| {
+            if dir > 0.0 {
+                max - PEEK_GAP - len * (1.0 + depth)
+            } else {
+                MARKER_INSET + PEEK_GAP + len * depth
+            }
+        };
+        items
+            .into_iter()
+            .map(|(id, size, scale, _)| {
+                let pos = if vertical {
+                    Vec2::new(inward(dir.x, size.x, view_max.x), at)
+                } else {
+                    Vec2::new(at, inward(dir.y, size.y, view_max.y))
+                };
+                at += along(size) + PEEK_GROUP_GAP;
+                (id, pos, scale)
+            })
+            .collect()
+    }
+
+    /// Ease each group's peek: out while the cursor is near any of its markers,
+    /// or over its open previews. Keyed by the group's lead pane. Returns
+    /// whether any peek is still moving.
+    fn update_peeks(
+        &mut self,
+        groups: &[Vec<OffscreenPane>],
+        c: Vec2,
+        mouse: Vec2,
+        dt: f32,
+    ) -> bool {
         let mut moving = false;
         let mut next = HashMap::new();
-        for m in markers {
-            let near = m.marker.shape.distance(mouse) < PEEK_RADIUS && m.marker.fade > 0.5;
-            let goal = if near { 1.0 } else { 0.0 };
-            let mut peek = self.peeks.get(&m.id).copied().unwrap_or(0.0);
+        for group in groups {
+            let lead = group[0].id;
+            let mut peek = self.peeks.get(&lead).copied().unwrap_or(0.0);
+            let near_marker = group[0].marker.fade > 0.5
+                && group
+                    .iter()
+                    .any(|m| m.marker.shape.distance(mouse) < PEEK_RADIUS);
+            let over_previews = peek > 0.5
+                && self
+                    .peek_layout(group, c, 1.0)
+                    .into_iter()
+                    .any(|(id, pos, scale)| {
+                        let size = self
+                            .scene
+                            .panes
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map_or(Vec2::default(), |p| p.size * scale);
+                        let pad = PEEK_GROUP_GAP;
+                        contains(
+                            &Rect {
+                                min: pos - Vec2::new(pad, pad),
+                                max: pos + size + Vec2::new(pad, pad),
+                            },
+                            mouse,
+                        )
+                    });
+            let goal = if near_marker || over_previews {
+                1.0
+            } else {
+                0.0
+            };
             moving |= ease(&mut peek, goal, dt, PEEK_EASE);
             if peek > 0.0 {
-                next.insert(m.id, peek);
+                next.insert(lead, peek);
             }
         }
         self.peeks = next;
@@ -509,63 +619,45 @@ impl LayerCanvas {
             .into_any_element()
     }
 
-    /// A small preview of an off-screen pane that slides in from its marker's
-    /// edge and fades up as the cursor approaches.
-    fn render_peek(
+    /// Minified previews of a group's panes that pop out from its marker's edge
+    /// while the group is peeking. Clicking one flies to that pane.
+    fn render_peeks(
         &self,
-        m: &OffscreenPane,
+        group: &[OffscreenPane],
         c: Vec2,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let peek = self.peeks.get(&m.id).copied()?;
-        let pane = self.scene.panes.iter().find(|p| p.id == m.id)?;
-        let scale = m
-            .proj
-            .scale
-            .min(PEEK_MAX.x / pane.size.x)
-            .min(PEEK_MAX.y / pane.size.y)
-            * (PEEK_POP_FROM + (1.0 - PEEK_POP_FROM) * peek);
-        let size = pane.size * scale;
-        let dir = m.marker.shape.dir();
-        let mid = m.marker.shape.midpoint();
-        let view_max = c * 2.0 - Vec2::new(MARKER_INSET, MARKER_INSET);
-        // How far the preview has slid in from behind the edge, in preview lengths.
-        let depth = -0.3 + peek * 0.3;
-        let place = |dir: f32, mid: f32, len: f32, max: f32| {
-            if dir > 0.0 {
-                max - PEEK_GAP - len * (1.0 + depth)
-            } else if dir < 0.0 {
-                MARKER_INSET + PEEK_GAP + len * depth
-            } else {
-                (mid - len / 2.0).clamp(MARKER_INSET, max - len)
-            }
+    ) -> Vec<AnyElement> {
+        let Some(peek) = self.peeks.get(&group[0].id).copied() else {
+            return Vec::new();
         };
-        let pos = Vec2::new(
-            place(dir.x, mid.x, size.x, view_max.x),
-            place(dir.y, mid.y, size.y, view_max.y),
-        );
-        let id = m.id;
-        Some(
-            div()
-                .id(("peek", id))
-                .absolute()
-                .left(px(pos.x))
-                .top(px(pos.y))
-                .w(px(size.x))
-                .h(px(size.y))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.menu = None;
-                        this.scene.fly_to(id);
-                        cx.notify();
-                    }),
+        self.peek_layout(group, c, peek)
+            .into_iter()
+            .filter_map(|(id, pos, scale)| {
+                let pane = self.scene.panes.iter().find(|p| p.id == id)?;
+                let size = pane.size * scale;
+                Some(
+                    div()
+                        .id(("peek", id))
+                        .absolute()
+                        .left(px(pos.x))
+                        .top(px(pos.y))
+                        .w(px(size.x))
+                        .h(px(size.y))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.menu = None;
+                                this.scene.fly_to(id);
+                                cx.notify();
+                            }),
+                        )
+                        .child(self.render_pane(pane, Vec2::default(), scale, peek * 0.95, true))
+                        .into_any_element(),
                 )
-                .child(self.render_pane(pane, Vec2::default(), scale, peek * 0.95, true))
-                .into_any_element(),
-        )
+            })
+            .collect()
     }
 
     /// The layer gauge broken out into one drop box per layer.
@@ -764,9 +856,9 @@ impl Render for LayerCanvas {
         }
         let c = Self::center(window);
         let dragged = self.drag.as_ref().map(|d| d.pane);
-        let markers = self.markers(c);
+        let groups = self.marker_groups(c);
         let mouse = v(window.mouse_position());
-        let peeking = self.update_peeks(&markers, mouse, dt);
+        let peeking = self.update_peeks(&groups, c, mouse, dt);
         let near_dock = self.drag.is_some() && mouse.x > c.x * 2.0 - DOCK_REACH;
         let mut docking = ease(
             &mut self.dock,
@@ -815,8 +907,8 @@ impl Render for LayerCanvas {
                         self.render_pane(pane, pos, proj.scale * pane.shown_scale, proj.alpha, false)
                     }),
             )
-            .children(markers.iter().map(|m| self.render_edge_marker(m, cx)))
-            .children(markers.iter().filter_map(|m| self.render_peek(m, c, cx)))
+            .children(groups.iter().map(|g| self.render_edge_marker(&g[0], cx)))
+            .children(groups.iter().flat_map(|g| self.render_peeks(g, c, cx)))
             .child(
                 div()
                     .absolute()
