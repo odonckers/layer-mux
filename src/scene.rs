@@ -21,6 +21,8 @@ const PINCH_MAX_LEAN: f32 = 0.2;
 /// Ease rates (1/s). The camera snaps faster than panes slide between layers.
 const CAMERA_EASE: f32 = 26.0;
 const PANE_EASE: f32 = 14.0;
+/// Pan glide when flying to a pane; slower than the layer snap so the trip reads.
+const FLY_EASE: f32 = 9.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -103,9 +105,17 @@ pub struct Camera {
     pub z: f32,
     /// Unspent pinch delta of the gesture in progress.
     pinch: f32,
+    /// Where `pan` is gliding to after a fly-to; manual panning cancels it.
+    pan_target: Option<Vec2>,
 }
 
 impl Camera {
+    /// Manual pan by a screen delta on the camera's own layer, where scale is 1.
+    pub fn pan_by(&mut self, delta: Vec2) {
+        self.pan_target = None;
+        self.pan = self.pan - delta;
+    }
+
     /// The depth the camera is easing toward: the resting layer, nudged by an
     /// in-progress pinch so the canvas follows the fingers before it snaps.
     pub fn goal(&self) -> f32 {
@@ -231,10 +241,14 @@ impl Scene {
 
     /// The front-most interactive pane under a point (offset from viewport center).
     pub fn hit(&self, screen: Vec2) -> Option<usize> {
+        self.hit_where(screen, Projection::interactive)
+    }
+
+    fn hit_where(&self, screen: Vec2, keep: impl Fn(&Projection) -> bool) -> Option<usize> {
         self.visible()
             .into_iter()
             .rev()
-            .filter(|(_, proj)| proj.interactive())
+            .filter(|(_, proj)| keep(proj))
             .find(|(pane, proj)| {
                 let w = self.camera.to_world(screen, proj.scale);
                 w.x >= pane.origin.x
@@ -265,9 +279,28 @@ impl Scene {
     }
 
     /// Advance animations by `dt` seconds; returns whether anything still moves.
+    /// Fly the camera to a pane: its layer, centered in view.
+    pub fn fly_to(&mut self, id: usize) {
+        let Some(pane) = self.panes.iter().find(|p| p.id == id) else {
+            return;
+        };
+        self.camera.layer = pane.layer;
+        self.camera.pan_target = Some(pane.origin + pane.size * 0.5);
+        self.raise(id);
+    }
+
     pub fn tick(&mut self, dt: f32) -> bool {
         let goal = self.camera.goal();
         let mut moving = ease(&mut self.camera.z, goal, dt, CAMERA_EASE);
+        if let Some(target) = self.camera.pan_target {
+            let cam = &mut self.camera;
+            let gliding = ease(&mut cam.pan.x, target.x, dt, FLY_EASE)
+                | ease(&mut cam.pan.y, target.y, dt, FLY_EASE);
+            if !gliding {
+                cam.pan_target = None;
+            }
+            moving |= gliding;
+        }
         for pane in &mut self.panes {
             moving |= ease(&mut pane.z, pane.layer as f32, dt, PANE_EASE);
         }
@@ -275,9 +308,230 @@ impl Scene {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+/// A marker starts fading in while this much of its pane is still on screen...
+const MARKER_FADE_START: f32 = 40.0;
+/// ...and is fully shown once the pane is this far past the edge.
+const MARKER_FADE_END: f32 = 40.0;
+
+/// Where an off-screen pane shows on the viewport edge. `dir` points outward,
+/// toward the pane: each component is -1, 0 or 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeMarker {
+    /// The pane is off one side: its span, clamped to that edge.
+    Bar { from: Vec2, to: Vec2, dir: Vec2 },
+    /// The pane is off a corner.
+    Dot { at: Vec2, dir: Vec2 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marker {
+    pub shape: EdgeMarker,
+    /// 0 while the pane is still on screen, 1 once it is clear of the edge.
+    pub fade: f32,
+}
+
+impl EdgeMarker {
+    pub fn dir(&self) -> Vec2 {
+        match *self {
+            EdgeMarker::Bar { dir, .. } | EdgeMarker::Dot { dir, .. } => dir,
+        }
+    }
+
+    /// Distance from `p` to the marker.
+    pub fn distance(&self, p: Vec2) -> f32 {
+        let (a, b) = match *self {
+            EdgeMarker::Bar { from, to, .. } => (from, to),
+            EdgeMarker::Dot { at, .. } => (at, at),
+        };
+        let ab = b - a;
+        let len2 = ab.x * ab.x + ab.y * ab.y;
+        let t = if len2 == 0.0 {
+            0.0
+        } else {
+            (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2).clamp(0.0, 1.0)
+        };
+        let d = p - (a + ab * t);
+        d.x.hypot(d.y)
+    }
+
+    pub fn midpoint(&self) -> Vec2 {
+        match *self {
+            EdgeMarker::Bar { from, to, .. } => (from + to) * 0.5,
+            EdgeMarker::Dot { at, .. } => at,
+        }
+    }
+}
+
+/// How far a pane extends past each side of `view` along one axis: positive
+/// when it is off that side by that much, negative while it still overlaps.
+fn gaps(pane_min: f32, pane_max: f32, view_min: f32, view_max: f32) -> (f32, f32) {
+    (view_min - pane_max, pane_min - view_max)
+}
+
+/// Marker for `pane` (screen rect) against `view` (the inset edge rect), or
+/// `None` while the pane is comfortably on screen.
+pub fn edge_marker(pane: Rect, view: Rect) -> Option<Marker> {
+    // The side the pane is leaving through on one axis, with its gap.
+    let side = |(low, high): (f32, f32)| {
+        if low > -MARKER_FADE_START {
+            Some((-1.0, low))
+        } else if high > -MARKER_FADE_START {
+            Some((1.0, high))
+        } else {
+            None
+        }
+    };
+    let x = side(gaps(pane.min.x, pane.max.x, view.min.x, view.max.x));
+    let y = side(gaps(pane.min.y, pane.max.y, view.min.y, view.max.y));
+    let edge = |sign: f32, min: f32, max: f32| if sign < 0.0 { min } else { max };
+    let span_x = (pane.min.x.max(view.min.x), pane.max.x.min(view.max.x));
+    let span_y = (pane.min.y.max(view.min.y), pane.max.y.min(view.max.y));
+    let fade = |gap: f32| {
+        let t = ((gap + MARKER_FADE_START) / (MARKER_FADE_START + MARKER_FADE_END)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let x_bar = |sx: f32, gx: f32| {
+        let at = edge(sx, view.min.x, view.max.x);
+        let (from, to) = (Vec2::new(at, span_y.0), Vec2::new(at, span_y.1));
+        (
+            EdgeMarker::Bar {
+                from,
+                to,
+                dir: Vec2::new(sx, 0.0),
+            },
+            gx,
+        )
+    };
+    let y_bar = |sy: f32, gy: f32| {
+        let at = edge(sy, view.min.y, view.max.y);
+        let (from, to) = (Vec2::new(span_x.0, at), Vec2::new(span_x.1, at));
+        (
+            EdgeMarker::Bar {
+                from,
+                to,
+                dir: Vec2::new(0.0, sy),
+            },
+            gy,
+        )
+    };
+    let (shape, gap) = match (x, y) {
+        (None, None) => return None,
+        (Some((sx, gx)), Some((sy, gy))) if gx > 0.0 && gy > 0.0 => (
+            EdgeMarker::Dot {
+                at: Vec2::new(
+                    edge(sx, view.min.x, view.max.x),
+                    edge(sy, view.min.y, view.max.y),
+                ),
+                dir: Vec2::new(sx, sy),
+            },
+            gx.max(gy),
+        ),
+        (Some((sx, gx)), Some((_, gy))) if gx >= gy => x_bar(sx, gx),
+        (Some((sx, gx)), None) => x_bar(sx, gx),
+        (_, Some((sy, gy))) => y_bar(sy, gy),
+    };
+    Some(Marker {
+        shape,
+        fade: fade(gap),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEW: Rect = Rect {
+        min: Vec2::new(0.0, 0.0),
+        max: Vec2::new(1000.0, 800.0),
+    };
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect {
+            min: Vec2::new(x, y),
+            max: Vec2::new(x + w, y + h),
+        }
+    }
+
+    #[test]
+    fn a_pane_on_screen_has_no_marker() {
+        assert_eq!(edge_marker(rect(100.0, 100.0, 100.0, 100.0), VIEW), None);
+    }
+
+    #[test]
+    fn a_pane_off_one_side_shows_its_span_on_that_edge() {
+        let m = edge_marker(rect(1200.0, 700.0, 300.0, 400.0), VIEW).unwrap();
+        assert_eq!(
+            m.shape,
+            EdgeMarker::Bar {
+                from: Vec2::new(1000.0, 700.0),
+                to: Vec2::new(1000.0, 800.0),
+                dir: Vec2::new(1.0, 0.0),
+            }
+        );
+        assert_eq!(m.fade, 1.0);
+        let m = edge_marker(rect(100.0, -500.0, 200.0, 100.0), VIEW).unwrap();
+        assert_eq!(
+            m.shape,
+            EdgeMarker::Bar {
+                from: Vec2::new(100.0, 0.0),
+                to: Vec2::new(300.0, 0.0),
+                dir: Vec2::new(0.0, -1.0),
+            }
+        );
+    }
+
+    #[test]
+    fn a_pane_off_a_corner_shows_a_dot_in_that_corner() {
+        let m = edge_marker(rect(-900.0, 900.0, 100.0, 100.0), VIEW).unwrap();
+        assert_eq!(
+            m.shape,
+            EdgeMarker::Dot {
+                at: Vec2::new(0.0, 800.0),
+                dir: Vec2::new(-1.0, 1.0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_marker_fades_in_as_its_pane_leaves() {
+        let fade_at =
+            |left: f32| edge_marker(rect(left, 300.0, 200.0, 100.0), VIEW).map(|m| m.fade);
+        assert_eq!(fade_at(900.0), None, "100px still on screen");
+        let leaving = fade_at(980.0).unwrap();
+        let just_off = fade_at(1001.0).unwrap();
+        assert!(leaving < just_off && just_off < 1.0);
+        assert_eq!(fade_at(1100.0), Some(1.0));
+    }
+
+    #[test]
+    fn marker_distance_measures_to_the_nearest_point_of_the_bar() {
+        let bar = EdgeMarker::Bar {
+            from: Vec2::new(1000.0, 100.0),
+            to: Vec2::new(1000.0, 300.0),
+            dir: Vec2::new(1.0, 0.0),
+        };
+        assert_eq!(bar.distance(Vec2::new(940.0, 200.0)), 60.0);
+        assert_eq!(bar.distance(Vec2::new(1000.0, 340.0)), 40.0);
+    }
+
+    #[test]
+    fn flying_to_a_pane_lands_on_its_layer_centered() {
+        let mut scene = crate::seed::scene();
+        let id = scene.panes.iter().find(|p| p.layer == 2).unwrap().id;
+        scene.fly_to(id);
+        for _ in 0..240 {
+            scene.tick(1.0 / 120.0);
+        }
+        let pane = scene.panes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(scene.camera.layer, 2);
+        assert_eq!(scene.camera.pan, pane.origin + pane.size * 0.5);
+    }
 
     #[test]
     fn camera_layer_is_unscaled_and_deeper_layers_shrink_and_dim() {
