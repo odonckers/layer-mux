@@ -1,4 +1,5 @@
 mod haptics;
+mod markers;
 mod scene;
 mod seed;
 
@@ -10,6 +11,7 @@ use gpui::{
     MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent, TitlebarOptions, TouchPhase, Window,
     WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
+use markers::{Border, Sprite, Sprites, Target};
 use scene::{
     EdgeMarker, LAYER_COUNT, LayerMove, Marker, PANE_EASE, Rect, Scene, Tone, Vec2, cluster, ease,
     edge_marker,
@@ -168,6 +170,8 @@ impl FrameMeter {
 }
 
 struct LayerCanvas {
+    /// Edge markers on screen, which travel between their targets.
+    sprites: Sprites,
     scene: Scene,
     drag: Option<Drag>,
     menu: Option<ContextMenu>,
@@ -573,50 +577,81 @@ impl LayerCanvas {
         moving
     }
 
-    fn render_edge_marker(&self, m: &OffscreenPane, cx: &mut Context<Self>) -> AnyElement {
+    /// The marker each group should show this frame, as a span of the border.
+    fn marker_targets(&self, groups: &[Vec<OffscreenPane>], border: &Border) -> Vec<Target> {
+        groups
+            .iter()
+            .map(|group| {
+                let m = &group[0];
+                let peek = self.peeks.get(&m.id).copied().unwrap_or(0.0);
+                let alpha = (MARKER_BRIGHTNESS
+                    * m.proj.alpha.max(0.3)
+                    * (1.2 - m.distance / 3000.0).clamp(0.35, 1.0)
+                    * m.marker.fade
+                    + 0.3 * peek)
+                    .min(1.0);
+                let half = match m.marker.shape {
+                    EdgeMarker::Bar { from, to, .. } => {
+                        let d = to - from;
+                        d.x.hypot(d.y) * MARKER_LENGTH / 2.0
+                    }
+                    EdgeMarker::Dot { .. } => 0.0,
+                };
+                Target {
+                    lead: m.id,
+                    s: border.param(m.marker.shape.midpoint()),
+                    half,
+                    thick: (4.0 * m.proj.scale).clamp(2.0, 4.0),
+                    alpha,
+                }
+            })
+            .collect()
+    }
+
+    /// One marker sprite: a bar along the border, bent around a corner while
+    /// it travels past one, or a dot when it has no length.
+    fn render_sprite(
+        &self,
+        sprite: &Sprite,
+        border: &Border,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         const HIT: f32 = 6.0;
-        let peek = self.peeks.get(&m.id).copied().unwrap_or(0.0);
-        let alpha = (MARKER_BRIGHTNESS
-            * m.proj.alpha.max(0.3)
-            * (1.2 - m.distance / 3000.0).clamp(0.35, 1.0)
-            * m.marker.fade
-            + 0.3 * peek)
-            .min(1.0);
-        let thick = (4.0 * m.proj.scale).clamp(2.0, 4.0);
-        let (from, to, pad) = match m.marker.shape {
-            EdgeMarker::Bar { from, to, .. } => {
-                let mid = (from + to) * 0.5;
-                let half = (to - from) * (MARKER_LENGTH / 2.0);
-                (mid - half, mid + half, thick / 2.0)
-            }
-            EdgeMarker::Dot { at, .. } => (at, at, thick * 0.75),
+        let lead = sprite.lead;
+        let pad = if sprite.half < 0.5 {
+            sprite.thick * 0.75
+        } else {
+            sprite.thick / 2.0
         };
-        let id = m.id;
-        div()
-            .id(("marker", id))
-            .absolute()
-            .left(px(from.x - pad - HIT))
-            .top(px(from.y - pad - HIT))
-            .w(px(to.x - from.x + 2.0 * (pad + HIT)))
-            .h(px(to.y - from.y + 2.0 * (pad + HIT)))
-            .p(px(HIT))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.menu = None;
-                    this.scene.fly_to(id);
-                    cx.notify();
-                }),
-            )
-            .child(
+        let color = Hsla::from(rgb(0xffffff)).opacity(sprite.alpha);
+        border
+            .pieces(sprite.s, sprite.half)
+            .into_iter()
+            .map(|(a, b)| {
+                let min = Vec2::new(a.x.min(b.x), a.y.min(b.y));
+                let max = Vec2::new(a.x.max(b.x), a.y.max(b.y));
                 div()
-                    .size_full()
-                    .rounded_full()
-                    .bg(Hsla::from(rgb(0xffffff)).opacity(alpha)),
-            )
-            .into_any_element()
+                    .absolute()
+                    .left(px(min.x - pad - HIT))
+                    .top(px(min.y - pad - HIT))
+                    .w(px(max.x - min.x + 2.0 * (pad + HIT)))
+                    .h(px(max.y - min.y + 2.0 * (pad + HIT)))
+                    .p(px(HIT))
+                    .when_some(lead, |d, id| {
+                        d.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.menu = None;
+                                this.scene.fly_to(id);
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .child(div().size_full().rounded_full().bg(color))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// Minified previews of a group's panes that pop out from its marker's edge
@@ -859,6 +894,12 @@ impl Render for LayerCanvas {
         let groups = self.marker_groups(c);
         let mouse = v(window.mouse_position());
         let peeking = self.update_peeks(&groups, c, mouse, dt);
+        let border = Border::new(Rect {
+            min: Vec2::new(MARKER_INSET, MARKER_INSET),
+            max: c * 2.0 - Vec2::new(MARKER_INSET, MARKER_INSET),
+        });
+        let targets = self.marker_targets(&groups, &border);
+        let gliding = self.sprites.update(&targets, &border, dt);
         let near_dock = self.drag.is_some() && mouse.x > c.x * 2.0 - DOCK_REACH;
         let mut docking = ease(
             &mut self.dock,
@@ -873,7 +914,7 @@ impl Render for LayerCanvas {
             1.0 - (1.0 - DOCK_NEAR_SHRINK) * self.dock
         };
         docking |= ease(&mut self.shrink, shrink_goal, dt, DOCK_EASE);
-        if moving || peeking || docking || self.bench {
+        if moving || peeking || docking || gliding || self.bench {
             window.request_animation_frame();
         }
 
@@ -907,7 +948,7 @@ impl Render for LayerCanvas {
                         self.render_pane(pane, pos, proj.scale * pane.shown_scale, proj.alpha, false)
                     }),
             )
-            .children(groups.iter().map(|g| self.render_edge_marker(&g[0], cx)))
+            .children(self.sprites.list.iter().flat_map(|sp| self.render_sprite(sp, &border, cx)))
             .children(groups.iter().flat_map(|g| self.render_peeks(g, c, cx)))
             .child(
                 div()
@@ -999,6 +1040,7 @@ fn main() {
                     meter: FrameMeter::new(),
                     bench,
                     peeks: HashMap::new(),
+                    sprites: Sprites::default(),
                     dock: 0.0,
                     shrink: 1.0,
                 })
