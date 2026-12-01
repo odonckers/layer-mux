@@ -35,6 +35,28 @@ const CAMERA_EASE: f32 = 26.0;
 const PANE_EASE: f32 = 14.0;
 /// Pan glide when flying to a pane; slower than the layer snap so the trip reads.
 const FLY_EASE: f32 = 9.0;
+/// World units kept clear between panes on one layer. Bigger reads as an
+/// airier cluster; smaller packs panes into a tight mosaic.
+pub const PANE_GAP: f32 = 24.0;
+/// The one world point that gathering centers a layer's cluster on, so
+/// gathered layers line up down the stack.
+pub const LAYER_ANCHOR: Vec2 = Vec2::new(0.0, 0.0);
+/// How much farther from the middle, in world units, a gathered pane will
+/// sit to be snug against one more neighbour. Higher fills nooks between
+/// windows first; zero packs purely by closeness to the middle.
+const NOOK_PULL: f32 = 120.0;
+/// How strongly a gathered pane leans toward the side it came from, against
+/// its pull to the middle (which counts 1). Higher keeps the old arrangement;
+/// zero lets every pane take whatever spot is nearest the middle.
+const SIDE_PULL: f32 = 0.3;
+/// A gathered pane already against the cluster keeps its spot unless another
+/// is better by more than this many world units, so gathering a gathered
+/// layer again does not shuffle near-equal spots.
+const STAY_PULL: f32 = 40.0;
+/// Overlap smaller than this is float noise from panes that only touch.
+const TOUCH_EPS: f32 = 0.01;
+/// Gap error below which two panes count as resting against each other.
+const TOUCH_SLACK: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -154,6 +176,13 @@ pub struct Pane {
 }
 
 impl Pane {
+    fn rect(&self) -> Rect {
+        Rect {
+            min: self.origin,
+            max: self.origin + self.size,
+        }
+    }
+
     /// The part of the pane at world point `w`, `reach` screen px beyond its
     /// border included, for a plane drawn at `scale`.
     /// A `background` pane (off the camera's layer) never resizes and moves
@@ -337,6 +366,17 @@ impl LayerMove {
     }
 }
 
+/// Which pane, if any, the user is acting on when a layer settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    /// Nothing in hand.
+    Rest,
+    /// Under the cursor: it stays exactly put and shoves others aside.
+    Held(usize),
+    /// Just placed: it steps clear of the panes already there.
+    Released(usize),
+}
+
 pub struct Scene {
     /// Draw order within a layer: later panes are on top.
     pub panes: Vec<Pane>,
@@ -422,6 +462,7 @@ impl Scene {
             pane.shown_scale = shown_scale;
         }
         self.raise(id);
+        self.settle(Focus::Released(id));
     }
 
     /// The id the next spawned pane gets.
@@ -450,6 +491,7 @@ impl Scene {
             shown,
             shown_scale,
         });
+        self.settle(Focus::Released(id));
         id
     }
 
@@ -458,6 +500,78 @@ impl Scene {
             pane.layer = mv.target(pane.layer);
         }
         self.raise(id);
+        self.settle(Focus::Released(id));
+    }
+
+    /// Keep panes on each layer from overlapping, with `PANE_GAP` between
+    /// them, while leaving them wherever they were put. A `Held` pane never
+    /// moves and shoves the others the shortest way clear. A `Released` pane
+    /// is the one that steps clear instead. Only `origin` changes; `shown`
+    /// glides after it.
+    pub fn settle(&mut self, focus: Focus) {
+        let rank = |p: &Pane| match focus {
+            Focus::Held(id) if id == p.id => 0,
+            Focus::Released(id) if id == p.id => 2,
+            _ => 1,
+        };
+        for layer in 0..LAYER_COUNT {
+            let mut order: Vec<usize> = (0..self.panes.len())
+                .filter(|&i| self.panes[i].layer == layer)
+                .collect();
+            order.sort_by_key(|&i| rank(&self.panes[i]));
+            let mut placed: Vec<Rect> = Vec::with_capacity(order.len());
+            for i in order {
+                let pane = &mut self.panes[i];
+                if focus != Focus::Held(pane.id) {
+                    pane.origin = nearest_free(pane.origin, pane.size, &placed);
+                }
+                placed.push(pane.rect());
+            }
+        }
+    }
+
+    /// Pull the panes on `layer` as tightly as they go into one cluster
+    /// centered on `LAYER_ANCHOR`. Biggest first, each pane takes the free
+    /// spot against the cluster nearest its middle, preferring nooks between
+    /// two panes and, among close calls, the side it came from. The camera
+    /// glides along when it is on that layer.
+    pub fn gather(&mut self, layer: usize) {
+        let mut order: Vec<usize> = (0..self.panes.len())
+            .filter(|&i| self.panes[i].layer == layer)
+            .collect();
+        if order.is_empty() {
+            return;
+        }
+        // Order and sides depend only on sizes and directions, not distances.
+        let area = |p: &Pane| p.size.x * p.size.y;
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&self.panes[a], &self.panes[b]);
+            area(b).total_cmp(&area(a)).then(a.id.cmp(&b.id))
+        });
+        let mut cluster: Vec<Rect> = Vec::with_capacity(order.len());
+        for &i in &order {
+            let pane = &mut self.panes[i];
+            // The side is measured from the point the pane packs toward, so a
+            // pane already packed lies straight along its own side and keeps
+            // its spot when gather runs again.
+            if let Some(b) = bounds(&cluster) {
+                let toward = (b.min + b.max) * 0.5;
+                let d = pane.origin + pane.size * 0.5 - toward;
+                let len = d.x.hypot(d.y);
+                let side = if len > 0.0 { d * (1.0 / len) } else { d };
+                pane.origin = nestle(pane.origin, pane.size, side, &cluster, toward);
+            }
+            cluster.push(pane.rect());
+        }
+        if let Some(b) = bounds(&cluster) {
+            let shift = LAYER_ANCHOR - (b.min + b.max) * 0.5;
+            for &i in &order {
+                self.panes[i].origin = self.panes[i].origin + shift;
+            }
+        }
+        if layer == self.camera.layer {
+            self.camera.pan_target = Some(LAYER_ANCHOR);
+        }
     }
 
     /// Advance animations by `dt` seconds; returns whether anything still moves.
@@ -497,6 +611,109 @@ impl Scene {
 pub struct Rect {
     pub min: Vec2,
     pub max: Vec2,
+}
+
+/// The box around every rect, if there are any.
+fn bounds(rects: &[Rect]) -> Option<Rect> {
+    rects.iter().copied().reduce(|b, r| Rect {
+        min: Vec2::new(b.min.x.min(r.min.x), b.min.y.min(r.min.y)),
+        max: Vec2::new(b.max.x.max(r.max.x), b.max.y.max(r.max.y)),
+    })
+}
+
+/// The region a pane's origin must stay out of to keep `PANE_GAP` from `r`.
+fn keep_out(r: &Rect, size: Vec2) -> Rect {
+    let gap = Vec2::new(PANE_GAP, PANE_GAP);
+    Rect {
+        min: r.min - size - gap + Vec2::new(TOUCH_EPS, TOUCH_EPS),
+        max: r.max + gap - Vec2::new(TOUCH_EPS, TOUCH_EPS),
+    }
+}
+
+fn is_free(origin: Vec2, size: Vec2, placed: &[Rect]) -> bool {
+    placed.iter().map(|r| keep_out(r, size)).all(|k| {
+        origin.x <= k.min.x || origin.x >= k.max.x || origin.y <= k.min.y || origin.y >= k.max.y
+    })
+}
+
+/// The origin nearest `want` where a pane of `size` clears every placed rect
+/// by `PANE_GAP`. Candidates sit flush against each rect's sides, so the pane
+/// slides out the shortest way, around corners included.
+fn nearest_free(want: Vec2, size: Vec2, placed: &[Rect]) -> Vec2 {
+    let xs: Vec<f32> = std::iter::once(want.x)
+        .chain(
+            placed
+                .iter()
+                .flat_map(|r| [r.min.x - size.x - PANE_GAP, r.max.x + PANE_GAP]),
+        )
+        .collect();
+    let ys: Vec<f32> = std::iter::once(want.y)
+        .chain(
+            placed
+                .iter()
+                .flat_map(|r| [r.min.y - size.y - PANE_GAP, r.max.y + PANE_GAP]),
+        )
+        .collect();
+    let dist = |p: Vec2| {
+        let d = p - want;
+        d.x * d.x + d.y * d.y
+    };
+    xs.iter()
+        .flat_map(|&x| ys.iter().map(move |&y| Vec2::new(x, y)))
+        .filter(|&p| is_free(p, size, placed))
+        .min_by(|a, b| dist(*a).total_cmp(&dist(*b)))
+        .unwrap_or(want)
+}
+
+/// Whether two panes rest against each other: `PANE_GAP` apart on one axis
+/// and side by side along the other, not just meeting at a corner.
+fn touches(a: &Rect, b: &Rect) -> bool {
+    let gap = |lo: f32, hi: f32, olo: f32, ohi: f32| (olo - hi).max(lo - ohi);
+    let beside = |lo: f32, hi: f32, olo: f32, ohi: f32| lo < ohi && olo < hi;
+    let snug = |g: f32| (g - PANE_GAP).abs() <= TOUCH_SLACK;
+    (snug(gap(a.min.x, a.max.x, b.min.x, b.max.x)) && beside(a.min.y, a.max.y, b.min.y, b.max.y))
+        || (snug(gap(a.min.y, a.max.y, b.min.y, b.max.y))
+            && beside(a.min.x, a.max.x, b.min.x, b.max.x))
+}
+
+/// Where a pane of `size` comes to rest against the `cluster`, as close to
+/// the cluster's middle `toward` as it fits. Every free spot flush against a
+/// cluster pane is a candidate, lined up with its edges or centered on
+/// `toward`. Spots snug against more panes win nooks, `side`, the unit
+/// direction the pane came from, breaks close calls toward that side, and the
+/// spot it is already `at` wins any near tie.
+fn nestle(at: Vec2, size: Vec2, side: Vec2, cluster: &[Rect], toward: Vec2) -> Vec2 {
+    let centered = toward - size * 0.5;
+    let axis = |c: f32, len: f32, lo: fn(&Rect) -> f32, hi: fn(&Rect) -> f32| {
+        let mut v = vec![c];
+        for r in cluster {
+            v.extend([lo(r) - len - PANE_GAP, hi(r) + PANE_GAP, lo(r), hi(r) - len]);
+        }
+        v
+    };
+    let xs = axis(centered.x, size.x, |r| r.min.x, |r| r.max.x);
+    let ys = axis(centered.y, size.y, |r| r.min.y, |r| r.max.y);
+    let length = |v: Vec2| v.x.hypot(v.y);
+    let cost = |p: Vec2| {
+        let rect = Rect {
+            min: p,
+            max: p + size,
+        };
+        let snug = cluster.iter().filter(|r| touches(&rect, r)).count();
+        (snug > 0).then(|| {
+            let offset = p + size * 0.5 - toward;
+            let along = offset.x * side.x + offset.y * side.y;
+            let stay = if p == at { STAY_PULL } else { 0.0 };
+            length(offset) - SIDE_PULL * along - NOOK_PULL * (snug - 1) as f32 - stay
+        })
+    };
+    xs.iter()
+        .flat_map(|&x| ys.iter().map(move |&y| Vec2::new(x, y)))
+        .chain([at])
+        .filter(|&p| is_free(p, size, cluster))
+        .filter_map(|p| cost(p).map(|c| (p, c)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or_else(|| nearest_free(centered, size, cluster), |(p, _)| p)
 }
 
 /// A marker starts fading in while this much of its pane is still on screen...
@@ -805,18 +1022,17 @@ mod tests {
         let id = scene.panes[0].id;
         scene.send_to_layer(id, 3, Vec2::new(12.0, 34.0), Vec2::new(500.0, 0.0), 0.35);
         let last = scene.panes.last().unwrap();
-        assert_eq!(
-            (last.id, last.layer, last.origin),
-            (id, 3, Vec2::new(12.0, 34.0))
-        );
+        assert_eq!((last.id, last.layer), (id, 3));
+        assert_no_overlap(&scene);
     }
 
     #[test]
     fn a_dropped_pane_glides_from_where_it_was_dropped() {
         let mut scene = crate::seed::scene();
         let id = scene.panes[0].id;
-        let (to, from) = (Vec2::new(12.0, 34.0), Vec2::new(500.0, 0.0));
-        scene.send_to_layer(id, 3, to, from, 0.35);
+        let from = Vec2::new(500.0, 0.0);
+        scene.send_to_layer(id, 3, Vec2::new(12.0, 34.0), from, 0.35);
+        let to = scene.panes.last().unwrap().origin;
         scene.tick(1.0 / 120.0);
         let pane = scene.panes.iter().find(|p| p.id == id).unwrap();
         assert!(
@@ -1053,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn a_spawned_pane_is_unique_centered_and_on_top_of_its_layer() {
+    fn a_spawned_pane_is_unique_and_on_top_of_its_layer() {
         let mut scene = test_scene();
         let new = || NewPane {
             title: "shell {id}".into(),
@@ -1070,5 +1286,305 @@ mod tests {
         assert_eq!(pane.title, format!("shell {id}"));
         assert_eq!(pane.size, NEW_PANE);
         assert_ne!(scene.spawn(2, Vec2::default(), 1.0, new()), id);
+    }
+
+    fn boxed(id: usize, layer: usize, x: f32, y: f32, w: f32, h: f32) -> Pane {
+        Pane {
+            id,
+            title: String::new(),
+            lines: vec![],
+            origin: Vec2::new(x, y),
+            size: Vec2::new(w, h),
+            layer,
+            z: layer as f32,
+            shown: Vec2::new(x, y),
+            shown_scale: 1.0,
+        }
+    }
+
+    fn scene_of(panes: Vec<Pane>) -> Scene {
+        Scene {
+            panes,
+            camera: Camera::default(),
+        }
+    }
+
+    fn by_id(scene: &Scene, id: usize) -> &Pane {
+        scene.panes.iter().find(|p| p.id == id).unwrap()
+    }
+
+    /// Clear space between two panes: negative when they overlap.
+    fn clearance(a: &Pane, b: &Pane) -> f32 {
+        let dx = (b.origin.x - (a.origin.x + a.size.x)).max(a.origin.x - (b.origin.x + b.size.x));
+        let dy = (b.origin.y - (a.origin.y + a.size.y)).max(a.origin.y - (b.origin.y + b.size.y));
+        dx.max(dy)
+    }
+
+    /// No two panes on the same layer come closer than the gap.
+    fn assert_no_overlap(scene: &Scene) {
+        for a in &scene.panes {
+            for b in scene
+                .panes
+                .iter()
+                .filter(|b| b.id > a.id && b.layer == a.layer)
+            {
+                let gap = clearance(a, b);
+                assert!(
+                    gap >= PANE_GAP - 0.1,
+                    "panes {} and {} on layer {} are {gap} apart",
+                    a.id,
+                    b.id,
+                    a.layer
+                );
+            }
+        }
+    }
+
+    /// Every pane on `layer` rests against another, and the box around them
+    /// is centered on the anchor.
+    fn assert_gathered(scene: &Scene, layer: usize) {
+        let on: Vec<&Pane> = scene.panes.iter().filter(|p| p.layer == layer).collect();
+        for a in &on {
+            let nearest = on
+                .iter()
+                .filter(|b| b.id != a.id)
+                .map(|b| clearance(a, b))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                on.len() == 1 || nearest <= PANE_GAP + 0.1,
+                "pane {} sits {nearest} from the cluster",
+                a.id
+            );
+        }
+        let lo = |f: fn(&Pane) -> f32| on.iter().map(|p| f(p)).fold(f32::INFINITY, f32::min);
+        let hi = |f: fn(&Pane) -> f32| on.iter().map(|p| f(p)).fold(f32::NEG_INFINITY, f32::max);
+        let middle = Vec2::new(
+            (lo(|p| p.origin.x) + hi(|p| p.origin.x + p.size.x)) * 0.5,
+            (lo(|p| p.origin.y) + hi(|p| p.origin.y + p.size.y)) * 0.5,
+        ) - LAYER_ANCHOR;
+        assert!(
+            middle.x.abs() < 0.1 && middle.y.abs() < 0.1,
+            "off center by {middle:?}"
+        );
+    }
+
+    fn origins(scene: &Scene) -> Vec<Vec2> {
+        scene.panes.iter().map(|p| p.origin).collect()
+    }
+
+    #[test]
+    fn the_starting_scene_has_no_overlaps() {
+        assert_no_overlap(&crate::seed::scene());
+    }
+
+    #[test]
+    fn a_pane_dropped_far_away_stays_where_it_was_dropped() {
+        let mut scene = crate::seed::scene();
+        let id = scene.panes.iter().find(|p| p.layer == 0).unwrap().id;
+        let far = Vec2::new(3000.0, 2500.0);
+        scene.pane_mut(id).unwrap().origin = far;
+        scene.settle(Focus::Held(id));
+        scene.settle(Focus::Released(id));
+        assert_eq!(by_id(&scene, id).origin, far);
+    }
+
+    #[test]
+    fn a_pane_dropped_on_another_steps_clear_by_the_gap_and_the_other_stays() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, -150.0, -100.0, 300.0, 200.0),
+            boxed(1, 0, 100.0, -90.0, 300.0, 200.0),
+        ]);
+        scene.settle(Focus::Released(1));
+        assert_eq!(by_id(&scene, 0).origin, Vec2::new(-150.0, -100.0));
+        let gap = clearance(by_id(&scene, 0), by_id(&scene, 1));
+        assert!((gap - PANE_GAP).abs() < 0.1, "{gap}");
+    }
+
+    #[test]
+    fn a_held_pane_stays_put_and_shoves_its_neighbours_aside() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, -150.0, -100.0, 300.0, 200.0),
+            boxed(1, 0, 174.0, -100.0, 300.0, 200.0),
+        ]);
+        let grabbed = Vec2::new(-100.0, -90.0);
+        scene.pane_mut(1).unwrap().origin = grabbed;
+        scene.settle(Focus::Held(1));
+        assert_eq!(by_id(&scene, 1).origin, grabbed);
+        assert_no_overlap(&scene);
+    }
+
+    #[test]
+    fn panes_clear_of_each_other_are_left_where_they_are() {
+        let mut scene = crate::seed::scene();
+        let before = origins(&scene);
+        scene.settle(Focus::Rest);
+        assert_eq!(origins(&scene), before);
+    }
+
+    #[test]
+    fn dragging_a_pane_around_leaves_panes_it_never_touches_alone() {
+        let mut scene = crate::seed::scene();
+        let id = scene.panes.iter().find(|p| p.layer == 0).unwrap().id;
+        let others = |s: &Scene| -> Vec<Vec2> {
+            s.panes
+                .iter()
+                .filter(|p| p.id != id)
+                .map(|p| p.origin)
+                .collect()
+        };
+        let before = others(&scene);
+        for step in 1..=20 {
+            scene.pane_mut(id).unwrap().origin = Vec2::new(800.0 + step as f32 * 100.0, -900.0);
+            scene.settle(Focus::Held(id));
+        }
+        assert_eq!(others(&scene), before);
+    }
+
+    #[test]
+    fn gathering_pulls_a_scattered_layer_into_one_centered_cluster() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, -2000.0, -900.0, 300.0, 200.0),
+            boxed(1, 0, 1500.0, 40.0, 420.0, 240.0),
+            boxed(2, 0, 200.0, 1800.0, 250.0, 300.0),
+            boxed(3, 0, 600.0, -1200.0, 500.0, 160.0),
+            boxed(4, 0, -300.0, 300.0, 200.0, 200.0),
+        ]);
+        scene.gather(0);
+        assert_no_overlap(&scene);
+        assert_gathered(&scene, 0);
+    }
+
+    #[test]
+    fn gathering_keeps_panes_on_the_side_they_came_from() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, -1500.0, 0.0, 300.0, 200.0),
+            boxed(1, 0, 0.0, 0.0, 300.0, 200.0),
+            boxed(2, 0, 1500.0, 0.0, 300.0, 200.0),
+        ]);
+        scene.gather(0);
+        let x = |id| by_id(&scene, id).origin.x;
+        assert!(
+            x(0) < x(2),
+            "the pane from the left stays left of the one from the right"
+        );
+    }
+
+    #[test]
+    fn a_gathered_pane_beside_two_windows_floats_into_the_nook_between_them() {
+        // A tall window on the left, a wide one along the bottom to its right.
+        let mut scene = scene_of(vec![
+            boxed(0, 0, 0.0, 0.0, 300.0, 400.0),
+            boxed(1, 0, 324.0, 324.0, 400.0, 200.0),
+            boxed(2, 0, 500.0, -200.0, 300.0, 200.0),
+        ]);
+        scene.gather(0);
+        let (left, bottom, loose) = (by_id(&scene, 0), by_id(&scene, 1), by_id(&scene, 2));
+        let left_gap = loose.origin.x - (left.origin.x + left.size.x);
+        let bottom_gap = bottom.origin.y - (loose.origin.y + loose.size.y);
+        assert!((left_gap - PANE_GAP).abs() < 0.1, "left gap {left_gap}");
+        assert!(
+            (bottom_gap - PANE_GAP).abs() < 0.1,
+            "bottom gap {bottom_gap}"
+        );
+    }
+
+    #[test]
+    fn gathering_packs_panes_tighter_than_a_row() {
+        let mut scene = scene_of(
+            (0..4)
+                .map(|i| boxed(i, 0, i as f32 * 1500.0, 0.0, 300.0, 200.0))
+                .collect(),
+        );
+        scene.gather(0);
+        let reach = scene
+            .panes
+            .iter()
+            .map(|p| {
+                let c = p.origin + p.size * 0.5 - LAYER_ANCHOR;
+                c.x.hypot(c.y)
+            })
+            .fold(0.0f32, f32::max);
+        // In a row, the outer two would sit 1.5 widths plus gaps out (486).
+        assert!(reach < 400.0, "farthest pane center is {reach} out");
+        assert_gathered(&scene, 0);
+    }
+
+    #[test]
+    fn a_lone_pane_gathers_onto_the_center_point() {
+        let mut scene = scene_of(vec![boxed(0, 1, 900.0, -700.0, 300.0, 200.0)]);
+        scene.gather(1);
+        let p = by_id(&scene, 0);
+        assert_eq!(p.origin + p.size * 0.5, LAYER_ANCHOR);
+    }
+
+    #[test]
+    fn gathering_one_layer_leaves_the_others_alone_and_brings_the_view_home() {
+        let mut scene = crate::seed::scene();
+        let elsewhere = |s: &Scene| -> Vec<Vec2> {
+            s.panes
+                .iter()
+                .filter(|p| p.layer != 0)
+                .map(|p| p.origin)
+                .collect()
+        };
+        let before = elsewhere(&scene);
+        scene.camera.pan = Vec2::new(400.0, 200.0);
+        scene.gather(0);
+        assert_eq!(elsewhere(&scene), before);
+        assert_gathered(&scene, 0);
+        for _ in 0..240 {
+            scene.tick(1.0 / 120.0);
+        }
+        assert_eq!(scene.camera.pan, LAYER_ANCHOR);
+    }
+
+    #[test]
+    fn gathering_twice_moves_nothing_the_second_time() {
+        let mut scene = crate::seed::scene();
+        for layer in 0..LAYER_COUNT {
+            scene.gather(layer);
+            let before = origins(&scene);
+            scene.gather(layer);
+            for (p, b) in scene.panes.iter().zip(before) {
+                let d = p.origin - b;
+                assert!(
+                    d.x.abs() < 0.1 && d.y.abs() < 0.1,
+                    "pane {} crept {d:?}",
+                    p.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panes_on_different_layers_may_overlap() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, -150.0, -100.0, 300.0, 200.0),
+            boxed(1, 1, -150.0, -100.0, 300.0, 200.0),
+        ]);
+        scene.settle(Focus::Rest);
+        assert_eq!(by_id(&scene, 0).origin, by_id(&scene, 1).origin);
+    }
+
+    #[test]
+    fn moving_a_pane_between_layers_leaves_neither_overlapping() {
+        let mut scene = crate::seed::scene();
+        let id = scene.panes.iter().find(|p| p.layer == 1).unwrap().id;
+        scene.move_layer(id, LayerMove::Forward);
+        assert_eq!(by_id(&scene, id).layer, 0);
+        assert_no_overlap(&scene);
+    }
+
+    #[test]
+    fn settled_panes_glide_to_their_new_spots() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, -150.0, -100.0, 300.0, 200.0),
+            boxed(1, 0, -140.0, -90.0, 300.0, 200.0),
+        ]);
+        scene.settle(Focus::Rest);
+        let moved = scene.panes.iter().find(|p| p.shown != p.origin).unwrap().id;
+        scene.tick(1.0 / 120.0);
+        let p = by_id(&scene, moved);
+        assert_ne!(p.shown, p.origin, "it slides rather than jumps");
     }
 }

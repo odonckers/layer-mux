@@ -14,8 +14,8 @@ use gpui::{
 };
 use markers::{Border, Sprite, Sprites, Target};
 use scene::{
-    EdgeMarker, Grip, LAYER_COUNT, LayerMove, Marker, NEW_PANE, NewPane, Rect, ResizeEdge, Scene,
-    Side, TITLE_BAR, Tone, Vec2, cluster, ease, edge_marker, resized,
+    EdgeMarker, Focus, Grip, LAYER_COUNT, LayerMove, Marker, NEW_PANE, NewPane, Rect, ResizeEdge,
+    Scene, Side, TITLE_BAR, Tone, Vec2, cluster, ease, edge_marker, resized,
 };
 
 const MONO: &str = "Menlo";
@@ -67,6 +67,10 @@ const TRAY_MIN_WIDTH: f32 = 160.0;
 /// Space between the tray's ends and its row of items, and between items.
 const TRAY_PAD: f32 = 36.0;
 const SLOT_GAP: f32 = 14.0;
+/// The gather button at the tray's right end: its side, and its distance
+/// from the last item.
+const GATHER_SIZE: f32 = 30.0;
+const GATHER_GAP: f32 = 22.0;
 /// An item is a miniature of its window at this scale of the window's size.
 const TILE_SCALE: f32 = 0.2;
 /// A resting item sits on the tray with its bottom this far above the tray's
@@ -220,13 +224,14 @@ fn dock_target(viewport: Vec2, t: f32, p: Vec2) -> Option<usize> {
     (0..LAYER_COUNT).min_by(|&a, &b| off(&rects[a]).total_cmp(&off(&rects[b])))
 }
 
-/// Screen rects of the toolbar's tray and of each slot's item, with each item
-/// `lifts[i]` up: -1 hidden in the tray, 0 resting, 1 hovered. The tray is drawn
-/// over the items, so their tucked-in part never shows. Drawing and hit testing
-/// both use this.
-fn toolbar_layout(viewport: Vec2, lifts: &[f32]) -> (Rect, Vec<Rect>) {
+/// Screen rects of the toolbar's tray, of each slot's item, and of the gather
+/// button after them, with each item `lifts[i]` up: -1 hidden in the tray, 0
+/// resting, 1 hovered. The tray is drawn over the items, so their tucked-in
+/// part never shows. Drawing and hit testing both use this.
+fn toolbar_layout(viewport: Vec2, lifts: &[f32]) -> (Rect, Vec<Rect>, Rect) {
     let sizes: Vec<Vec2> = TOOLS.iter().map(|t| t.size() * TILE_SCALE).collect();
-    let row = sizes.iter().map(|s| s.x).sum::<f32>() + SLOT_GAP * (sizes.len() as f32 - 1.0);
+    let items_row = sizes.iter().map(|s| s.x).sum::<f32>() + SLOT_GAP * (sizes.len() as f32 - 1.0);
+    let row = items_row + GATHER_GAP + GATHER_SIZE;
     let width = (row + 2.0 * TRAY_PAD).max(TRAY_MIN_WIDTH);
     let tray_min = Vec2::new(
         (viewport.x - width) / 2.0,
@@ -253,15 +258,23 @@ fn toolbar_layout(viewport: Vec2, lifts: &[f32]) -> (Rect, Vec<Rect>) {
             }
         })
         .collect();
-    (tray, items)
+    let gather_min = Vec2::new(
+        tray.min.x + (width - row) / 2.0 + items_row + GATHER_GAP,
+        tray.min.y + (TRAY_HEIGHT - GATHER_SIZE) / 2.0,
+    );
+    let gather = Rect {
+        min: gather_min,
+        max: gather_min + Vec2::new(GATHER_SIZE, GATHER_SIZE),
+    };
+    (tray, items, gather)
 }
 
 /// The slot whose visible item is under `p`. The tray hides what it covers.
 fn item_at(viewport: Vec2, lifts: &[f32], p: Vec2) -> Option<usize> {
-    let (tray, items) = toolbar_layout(viewport, lifts);
+    let (tray, items, _) = toolbar_layout(viewport, lifts);
     // A slot is its whole column: from the item's top, or where it rests when
     // that is higher, down through the tray, widened into half the gaps.
-    let (_, rest) = toolbar_layout(viewport, &vec![0.0; lifts.len()]);
+    let (_, rest, _) = toolbar_layout(viewport, &vec![0.0; lifts.len()]);
     items.iter().zip(&rest).position(|(r, rest)| {
         let column = Rect {
             min: Vec2::new(r.min.x - SLOT_GAP / 2.0, r.min.y.min(rest.min.y)),
@@ -612,7 +625,12 @@ impl LayerCanvas {
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
+            let focus = match &self.gesture {
+                Some(Gesture::Move(drag)) => Focus::Released(drag.pane),
+                _ => Focus::Rest,
+            };
             self.gesture = None;
+            self.scene.settle(focus);
             cx.notify();
             return;
         }
@@ -646,6 +664,9 @@ impl LayerCanvas {
             }
             Gesture::Spawn { over, .. } => *over = dock_box,
         }
+        if let Some(held) = self.active_pane() {
+            self.scene.settle(Focus::Held(held));
+        }
         cx.notify();
     }
 
@@ -659,6 +680,7 @@ impl LayerCanvas {
         let drag = match gesture {
             Gesture::Move(drag) => drag,
             Gesture::Resize { .. } => {
+                self.scene.settle(Focus::Rest);
                 cx.notify();
                 return;
             }
@@ -670,6 +692,7 @@ impl LayerCanvas {
         };
         let shrink = std::mem::replace(&mut self.shrink, 1.0);
         let Some(layer) = drag.over else {
+            self.scene.settle(Focus::Released(drag.pane));
             cx.notify();
             return;
         };
@@ -699,7 +722,7 @@ impl LayerCanvas {
         let scale = held_scale(self.spawn_grow, full) * shrink;
         let center = held_center(mouse, grab, scale);
         self.spawn_grow = 0.0;
-        let (tray, _) = toolbar_layout(c * 2.0, &self.lifts());
+        let (tray, _, _) = toolbar_layout(c * 2.0, &self.lifts());
         if contains(&tray, mouse)
             && let Some(slot) = TOOLS.iter().position(|t| *t == tool)
         {
@@ -1348,7 +1371,9 @@ impl LayerCanvas {
         &self,
         tray: Rect,
         items: &[Rect],
+        gather: Rect,
         homing: Option<impl IntoElement>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
             .absolute()
@@ -1366,6 +1391,7 @@ impl LayerCanvas {
                     .border_color(rgb(0x2e2e2e))
                     .shadow_lg(),
             )
+            .child(self.render_gather(gather, cx))
             .child(
                 div()
                     .absolute()
@@ -1385,6 +1411,44 @@ impl LayerCanvas {
                     ),
             )
             .children(homing)
+    }
+
+    /// The tray's gather button: four tiles packed in a square. A click pulls
+    /// the panes on the current layer into a cluster on the center point.
+    fn render_gather(&self, at: Rect, cx: &mut Context<Self>) -> impl IntoElement {
+        let tile = || {
+            div()
+                .size(px(7.0))
+                .rounded(px(1.5))
+                .bg(Hsla::from(rgb(0xffffff)).opacity(0.55))
+        };
+        let row = || div().flex().gap(px(3.0)).child(tile()).child(tile());
+        div()
+            .id("gather")
+            .absolute()
+            .left(px(at.min.x))
+            .top(px(at.min.y))
+            .size(px(at.max.x - at.min.x))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(3.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(Hsla::from(rgb(0xffffff)).opacity(0.08)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.menu = None;
+                    let layer = this.scene.camera.layer;
+                    this.scene.gather(layer);
+                    cx.notify();
+                }),
+            )
+            .child(row())
+            .child(row())
     }
 
     /// A tool's window at any size, from the miniature in the tray to the real
@@ -1533,7 +1597,7 @@ impl Render for LayerCanvas {
             };
             toolbar |= ease(&mut slot.lift, goal, dt, SLOT_EASE);
         }
-        let (tray, items) = toolbar_layout(viewport, &self.lifts());
+        let (tray, items, gather) = toolbar_layout(viewport, &self.lifts());
         let grow_goal = if held.is_some() {
             spawn_progress(tray.min.y, mouse.y)
         } else {
@@ -1632,7 +1696,7 @@ impl Render for LayerCanvas {
                     self.render_pane(pane, pos, proj.scale * self.shrink, proj.alpha, false)
                 },
             ))
-            .child(self.render_toolbar(tray, &items, homing_item))
+            .child(self.render_toolbar(tray, &items, gather, homing_item, cx))
             .children(held_item)
             .child(
                 div()
@@ -1736,7 +1800,7 @@ mod tests {
     const VIEWPORT: Vec2 = Vec2::new(1400.0, 900.0);
 
     fn item(lift: f32) -> (Rect, Rect) {
-        let (tray, items) = toolbar_layout(VIEWPORT, &[lift]);
+        let (tray, items, _) = toolbar_layout(VIEWPORT, &[lift]);
         (tray, items[0])
     }
 
@@ -1824,6 +1888,15 @@ mod tests {
         assert!((drawn_center.x - center.x).abs() < 0.01);
         assert!((drawn_center.y - center.y).abs() < 0.01);
         assert!((drawn.x - Tool::Terminal.size().x * scale).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_gather_button_sits_in_the_tray_clear_of_every_item() {
+        let (tray, items, gather) = toolbar_layout(VIEWPORT, &[0.0; TOOLS.len()]);
+        assert!(contains(&tray, gather.min) && contains(&tray, gather.max));
+        for item in items {
+            assert!(gather.min.x >= item.max.x + SLOT_GAP, "{item:?} {gather:?}");
+        }
     }
 
     #[test]

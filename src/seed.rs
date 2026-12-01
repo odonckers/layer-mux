@@ -1,6 +1,6 @@
 //! A hand-written starting scene. Later this is what an agent draws.
 
-use crate::scene::{Camera, Pane, Scene, Tone, Vec2};
+use crate::scene::{self, Camera, Pane, Scene, Tone, Vec2};
 
 fn pane(
     id: usize,
@@ -182,8 +182,10 @@ pub fn scene() -> Scene {
             &[(Dim, "…")],
         ),
     ];
-    Scene {
+    let mut scene = Scene {
         panes,
         camera: Camera::default(),
-    }
+    };
+    scene.settle(scene::Focus::Rest);
+    scene
 }
