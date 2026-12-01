@@ -5,6 +5,18 @@
 //! can drive the scene without a window.
 
 pub const LAYER_COUNT: usize = 5;
+/// World height of a pane's title bar, the strip that moves the pane. A taller
+/// bar is an easier grab; the body below stays free for selecting text.
+pub const TITLE_BAR: f32 = 26.0;
+/// Smallest a pane can be resized to, in world units.
+pub const MIN_PANE: Vec2 = Vec2::new(180.0, 100.0);
+/// Size of a pane spawned from the toolbar, in world units.
+pub const NEW_PANE: Vec2 = Vec2::new(420.0, 240.0);
+/// Screen px either side of a pane border that grabs it for resizing. Wider
+/// feels forgiving; narrower lets the title bar's corners stay grabbable.
+const RESIZE_GRIP: f32 = 6.0;
+/// Screen px along each edge from a corner that grabs the corner.
+const CORNER_GRIP: f32 = 14.0;
 /// World-space distance between two adjacent layers.
 const LAYER_GAP: f32 = 700.0;
 /// Distance from the eye to the projection plane. Smaller means stronger perspective.
@@ -57,6 +69,46 @@ impl std::ops::Mul<f32> for Vec2 {
     }
 }
 
+/// Which end of an axis: left/top is `Min`, right/bottom is `Max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Min,
+    Max,
+}
+
+/// The border sides a resize drags. Never both `None`; corners have both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeEdge {
+    pub x: Option<Side>,
+    pub y: Option<Side>,
+}
+
+/// The part of a pane under the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grip {
+    /// A press here moves the pane: its title bar, or anywhere on a pane off the camera layer.
+    Move,
+    Body,
+    Resize(ResizeEdge),
+}
+
+/// New origin and size after dragging `edge` by a world `delta`. Only the
+/// grabbed sides move, and the opposite side stays put when the minimum size
+/// stops the drag.
+pub fn resized(origin: Vec2, size: Vec2, edge: ResizeEdge, delta: Vec2) -> (Vec2, Vec2) {
+    let axis = |o: f32, len: f32, side: Option<Side>, d: f32, min: f32| match side {
+        None => (o, len),
+        Some(Side::Min) => {
+            let start = (o + d).min(o + len - min);
+            (start, o + len - start)
+        }
+        Some(Side::Max) => (o, (len + d).max(min)),
+    };
+    let (x, w) = axis(origin.x, size.x, edge.x, delta.x, MIN_PANE.x);
+    let (y, h) = axis(origin.y, size.y, edge.y, delta.y, MIN_PANE.y);
+    (Vec2::new(x, y), Vec2::new(w, h))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Plain,
@@ -65,6 +117,22 @@ pub enum Tone {
     Cyan,
     Amber,
     Red,
+}
+
+/// What a toolbar tool makes: the pane's title (with `{id}` standing for the
+/// pane's id), its starting lines, and its size in world units.
+#[derive(Clone, Debug)]
+pub struct NewPane {
+    pub title: String,
+    pub lines: Vec<(Tone, String)>,
+    pub size: Vec2,
+}
+
+impl NewPane {
+    /// The title of the pane that will get `id`.
+    pub fn titled(&self, id: usize) -> String {
+        self.title.replace("{id}", &id.to_string())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +151,51 @@ pub struct Pane {
     pub shown: Vec2,
     /// Extra rendered scale; eases toward 1 so a pane shrunk for a drop regrows.
     pub shown_scale: f32,
+}
+
+impl Pane {
+    /// The part of the pane at world point `w`, `reach` screen px beyond its
+    /// border included, for a plane drawn at `scale`.
+    /// A `background` pane (off the camera's layer) never resizes and moves
+    /// from anywhere inside its border, so it is an easy target.
+    fn grip_at(&self, w: Vec2, scale: f32, reach: f32, background: bool) -> Option<Grip> {
+        let reach = if background { 0.0 } else { reach };
+        let g = reach / scale;
+        let (l, t) = (self.origin.x, self.origin.y);
+        let (r, b) = (l + self.size.x, t + self.size.y);
+        if w.x < l - g || w.x > r + g || w.y < t - g || w.y > b + g {
+            return None;
+        }
+        if background {
+            return Some(Grip::Move);
+        }
+        // The side of an axis whose border `w` is within `within` of.
+        let near = |p: f32, lo: f32, hi: f32, within: f32| {
+            let (dl, dh) = ((p - lo).abs(), (p - hi).abs());
+            match (dl <= within, dh <= within) {
+                (true, true) => Some(if dl <= dh { Side::Min } else { Side::Max }),
+                (true, false) => Some(Side::Min),
+                (false, true) => Some(Side::Max),
+                _ => None,
+            }
+        };
+        let corner = CORNER_GRIP / scale;
+        let (ex, ey) = (near(w.x, l, r, g), near(w.y, t, b, g));
+        let edge = match (ex, ey) {
+            (Some(x), Some(y)) => Some((Some(x), Some(y))),
+            (Some(x), None) => Some((Some(x), near(w.y, t, b, corner))),
+            (None, Some(y)) => Some((near(w.x, l, r, corner), Some(y))),
+            (None, None) => None,
+        };
+        if let Some((x, y)) = edge {
+            return Some(Grip::Resize(ResizeEdge { x, y }));
+        }
+        Some(if w.y <= t + TITLE_BAR {
+            Grip::Move
+        } else {
+            Grip::Body
+        })
+    }
 }
 
 /// Where a pane lands on screen for the current camera.
@@ -245,28 +358,39 @@ impl Scene {
 
     /// The front-most interactive pane under a point (offset from viewport center).
     pub fn hit(&self, screen: Vec2) -> Option<usize> {
-        self.hit_where(screen, Projection::interactive)
+        self.hit_where(screen, Projection::interactive, 0.0)
+            .map(|(id, _)| id)
+    }
+
+    /// The front-most interactive pane under a point and the part of it that
+    /// is grabbed. Panes count a resize grip's width beyond their border.
+    pub fn grip(&self, screen: Vec2) -> Option<(usize, Grip)> {
+        self.hit_where(screen, Projection::interactive, RESIZE_GRIP)
     }
 
     /// The front-most pane under a point on any layer still ahead of the camera,
     /// however faint. For reaching into deep layers rather than grabbing.
     pub fn hit_visible(&self, screen: Vec2) -> Option<usize> {
-        self.hit_where(screen, |proj| proj.scale <= 1.15)
+        self.hit_where(screen, |proj| proj.scale <= 1.15, 0.0)
+            .map(|(id, _)| id)
     }
 
-    fn hit_where(&self, screen: Vec2, keep: impl Fn(&Projection) -> bool) -> Option<usize> {
+    /// `reach` is how many screen px beyond a pane's border still count.
+    fn hit_where(
+        &self,
+        screen: Vec2,
+        keep: impl Fn(&Projection) -> bool,
+        reach: f32,
+    ) -> Option<(usize, Grip)> {
         self.visible()
             .into_iter()
             .rev()
             .filter(|(_, proj)| keep(proj))
-            .find(|(pane, proj)| {
+            .find_map(|(pane, proj)| {
                 let w = self.camera.to_world(screen, proj.scale);
-                w.x >= pane.origin.x
-                    && w.y >= pane.origin.y
-                    && w.x <= pane.origin.x + pane.size.x
-                    && w.y <= pane.origin.y + pane.size.y
+                pane.grip_at(w, proj.scale, reach, pane.layer != self.camera.layer)
+                    .map(|g| (pane.id, g))
             })
-            .map(|(pane, _)| pane.id)
     }
 
     pub fn pane_mut(&mut self, id: usize) -> Option<&mut Pane> {
@@ -298,6 +422,35 @@ impl Scene {
             pane.shown_scale = shown_scale;
         }
         self.raise(id);
+    }
+
+    /// The id the next spawned pane gets.
+    pub fn next_id(&self) -> usize {
+        self.panes.iter().map(|p| p.id).max().map_or(0, |m| m + 1)
+    }
+
+    /// Add a pane made from `new`, centered on `center`, on top of `layer`.
+    /// It is drawn at `shown_scale`, still centered on `center`, and eases up
+    /// to full size.
+    pub fn spawn(&mut self, layer: usize, center: Vec2, shown_scale: f32, new: NewPane) -> usize {
+        let id = self.next_id();
+        let layer = layer.min(LAYER_COUNT - 1);
+        let origin = center - new.size * 0.5;
+        // Drawn from its top-left, so at `shown_scale` it sits where a window
+        // of that size centered on `center` would, then grows from there.
+        let shown = center - new.size * (0.5 * shown_scale);
+        self.panes.push(Pane {
+            id,
+            title: new.titled(id),
+            lines: new.lines,
+            origin,
+            size: new.size,
+            layer,
+            z: layer as f32,
+            shown,
+            shown_scale,
+        });
+        id
     }
 
     pub fn move_layer(&mut self, id: usize, mv: LayerMove) {
@@ -782,5 +935,140 @@ mod tests {
         scene.camera.layer = 1;
         scene.camera.z = 1.0;
         assert_eq!(scene.hit(Vec2::default()), Some(1));
+    }
+
+    fn test_scene() -> Scene {
+        Scene {
+            panes: vec![Pane {
+                id: 3,
+                title: "t".into(),
+                lines: vec![],
+                origin: Vec2::new(-100.0, -50.0),
+                size: Vec2::new(200.0, 100.0),
+                layer: 0,
+                z: 0.0,
+                shown: Vec2::new(-100.0, -50.0),
+                shown_scale: 1.0,
+            }],
+            camera: Camera::default(),
+        }
+    }
+
+    fn grip_at(x: f32, y: f32) -> Option<Grip> {
+        test_scene().grip(Vec2::new(x, y)).map(|(_, g)| g)
+    }
+
+    fn edge(x: Option<Side>, y: Option<Side>) -> Grip {
+        Grip::Resize(ResizeEdge { x, y })
+    }
+
+    #[test]
+    fn the_top_strip_of_a_pane_moves_it_and_the_middle_is_body() {
+        assert_eq!(grip_at(0.0, -50.0 + TITLE_BAR - 2.0), Some(Grip::Move));
+        assert_eq!(grip_at(0.0, 30.0), Some(Grip::Body));
+        assert_eq!(grip_at(500.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_background_pane_moves_from_anywhere_and_never_resizes() {
+        let mut scene = test_scene();
+        scene.panes[0].layer = 1;
+        scene.panes[0].z = 1.0;
+        let proj = scene.visible()[0].1;
+        let at = |x: f32, y: f32| {
+            let p = scene.camera.to_screen(Vec2::new(x, y), proj.scale);
+            scene.grip(p).map(|(_, g)| g)
+        };
+        assert_eq!(at(0.0, 0.0), Some(Grip::Move));
+        assert_eq!(at(100.0 - 1.0, 0.0), Some(Grip::Move));
+        assert_eq!(at(0.0, 50.0 - 1.0), Some(Grip::Move));
+        assert_eq!(at(100.0 + 2.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_point_just_outside_the_right_border_grabs_the_right_edge() {
+        assert_eq!(
+            grip_at(100.0 + RESIZE_GRIP - 1.0, 0.0),
+            Some(edge(Some(Side::Max), None))
+        );
+        assert_eq!(
+            grip_at(-100.0 + 2.0, 0.0),
+            Some(edge(Some(Side::Min), None))
+        );
+        assert_eq!(grip_at(100.0 + RESIZE_GRIP + 2.0, 0.0), None);
+    }
+
+    #[test]
+    fn near_a_corner_grabs_the_corner_on_both_sides() {
+        assert_eq!(
+            grip_at(100.0 + 2.0, -50.0 + 8.0),
+            Some(edge(Some(Side::Max), Some(Side::Min)))
+        );
+        assert_eq!(
+            grip_at(-100.0 + 8.0, 50.0 + 2.0),
+            Some(edge(Some(Side::Min), Some(Side::Max)))
+        );
+    }
+
+    #[test]
+    fn resizing_from_the_left_keeps_the_right_edge_fixed() {
+        let left = ResizeEdge {
+            x: Some(Side::Min),
+            y: None,
+        };
+        let (o, s) = resized(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(300.0, 200.0),
+            left,
+            Vec2::new(-40.0, 25.0),
+        );
+        assert_eq!((o, s), (Vec2::new(-40.0, 0.0), Vec2::new(340.0, 200.0)));
+    }
+
+    #[test]
+    fn shrinking_past_the_minimum_stops_without_moving_the_opposite_side() {
+        let left = ResizeEdge {
+            x: Some(Side::Min),
+            y: None,
+        };
+        let (o, s) = resized(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(300.0, 200.0),
+            left,
+            Vec2::new(500.0, 0.0),
+        );
+        assert_eq!(o.x + s.x, 300.0);
+        assert_eq!(s.x, MIN_PANE.x);
+        let bottom_right = ResizeEdge {
+            x: Some(Side::Max),
+            y: Some(Side::Max),
+        };
+        let (o, s) = resized(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(300.0, 200.0),
+            bottom_right,
+            Vec2::new(-900.0, -900.0),
+        );
+        assert_eq!((o, s), (Vec2::new(0.0, 0.0), MIN_PANE));
+    }
+
+    #[test]
+    fn a_spawned_pane_is_unique_centered_and_on_top_of_its_layer() {
+        let mut scene = test_scene();
+        let new = || NewPane {
+            title: "shell {id}".into(),
+            lines: vec![(Tone::Green, "$ ".into())],
+            size: NEW_PANE,
+        };
+        let id = scene.spawn(2, Vec2::new(300.0, 100.0), 0.5, new());
+        assert_ne!(id, 3);
+        let pane = scene.panes.last().unwrap();
+        assert_eq!((pane.id, pane.layer, pane.z), (id, 2, 2.0));
+        assert_eq!(pane.origin + pane.size * 0.5, Vec2::new(300.0, 100.0));
+        assert_eq!(pane.shown_scale, 0.5);
+        assert_eq!(pane.shown + pane.size * 0.25, Vec2::new(300.0, 100.0));
+        assert_eq!(pane.title, format!("shell {id}"));
+        assert_eq!(pane.size, NEW_PANE);
+        assert_ne!(scene.spawn(2, Vec2::default(), 1.0, new()), id);
     }
 }

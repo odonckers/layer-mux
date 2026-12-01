@@ -7,13 +7,15 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent, TitlebarOptions, TouchPhase, Window,
-    WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, CursorStyle, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent, TitlebarOptions,
+    TouchPhase, Window, WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb,
+    size,
 };
 use markers::{Border, Sprite, Sprites, Target};
 use scene::{
-    EdgeMarker, LAYER_COUNT, LayerMove, Marker, Rect, Scene, Tone, Vec2, cluster, ease, edge_marker,
+    EdgeMarker, Grip, LAYER_COUNT, LayerMove, Marker, NEW_PANE, NewPane, Rect, ResizeEdge, Scene,
+    Side, TITLE_BAR, Tone, Vec2, cluster, ease, edge_marker, resized,
 };
 
 const MONO: &str = "Menlo";
@@ -54,6 +56,120 @@ const PEEK_MAX: Vec2 = Vec2::new(200.0, 125.0);
 /// its previews.
 const PEEK_GAP: f32 = 4.0;
 const PEEK_BOX_PAD: f32 = 16.0;
+
+/// The tray is a solid panel at the bottom center, this tall.
+const TRAY_HEIGHT: f32 = 52.0;
+/// Gap between the tray and the window's bottom edge.
+const TRAY_MARGIN: f32 = 14.0;
+const TRAY_RADIUS: f32 = 14.0;
+/// The tray never gets narrower than this, so one item doesn't look lost.
+const TRAY_MIN_WIDTH: f32 = 160.0;
+/// Space between the tray's ends and its row of items, and between items.
+const TRAY_PAD: f32 = 36.0;
+const SLOT_GAP: f32 = 14.0;
+/// An item is a miniature of its window at this scale of the window's size.
+const TILE_SCALE: f32 = 0.2;
+/// A resting item sits on the tray with its bottom this far above the tray's
+/// bottom edge, so it pokes a little above the tray's top. More raises it.
+const TILE_RAISE: f32 = 12.0;
+/// How far an item rises when hovered, in px.
+const TILE_LIFT: f32 = 10.0;
+/// Corner radius of an item at miniature size; it squares off as the item
+/// becomes the real window, which has no rounding.
+const TILE_RADIUS: f32 = 5.0;
+/// How fast items rise, settle and refill (1/s).
+const SLOT_EASE: f32 = 18.0;
+/// The held item reaches full window size this many px above the tray.
+const SPAWN_RISE: f32 = 120.0;
+/// How fast the held item grows toward the cursor's height (1/s); lower is softer.
+const SPAWN_EASE: f32 = 16.0;
+/// How fast a cancelled item flies back into its slot (1/s).
+const HOME_EASE: f32 = 14.0;
+/// The miniature's bars give way to the real title and lines as the item
+/// passes this fraction of full size, over `CONTENT_FADE` more of it.
+const CONTENT_FROM: f32 = 0.45;
+const CONTENT_FADE: f32 = 0.15;
+/// Placeholder bars in a miniature, in window units: left padding, thickness,
+/// first bar's gap below the title strip, and the pitch between bars.
+const ART_PAD: f32 = 24.0;
+const ART_BAR: f32 = 20.0;
+const ART_TOP: f32 = 24.0;
+const ART_PITCH: f32 = 38.0;
+
+/// Something the toolbar can pull out. Adding one means a variant here, its
+/// `size`, `template` and `art`, and an entry in `TOOLS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tool {
+    Terminal,
+}
+
+const TOOLS: [Tool; 1] = [Tool::Terminal];
+
+impl Tool {
+    fn size(self) -> Vec2 {
+        match self {
+            Tool::Terminal => NEW_PANE,
+        }
+    }
+
+    /// What dropping this tool makes.
+    fn template(self) -> NewPane {
+        match self {
+            Tool::Terminal => NewPane {
+                title: "shell {id}".into(),
+                lines: vec![(Tone::Green, "$ ".into())],
+                size: self.size(),
+            },
+        }
+    }
+
+    /// The miniature's stand-in for text: each bar's width as a fraction of
+    /// the window, and its tone.
+    fn art(self) -> [(f32, Tone); 3] {
+        match self {
+            Tool::Terminal => [(0.5, Tone::Green), (0.75, Tone::Cyan), (0.35, Tone::Dim)],
+        }
+    }
+}
+
+/// One toolbar slot.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    /// -1 hidden inside the tray, 0 resting, 1 hovered.
+    lift: f32,
+}
+
+/// An item flying back into its slot after a cancelled drag.
+struct Homing {
+    tool: Tool,
+    /// The slot it lands in, kept empty until it does.
+    slot: usize,
+    /// Screen center of the item.
+    center: Vec2,
+    scale: f32,
+}
+
+/// One pointer gesture at a time.
+enum Gesture {
+    Move(Drag),
+    Resize {
+        pane: usize,
+        edge: ResizeEdge,
+        start_origin: Vec2,
+        start_size: Vec2,
+        /// Screen position where the grab began.
+        start_mouse: Vec2,
+    },
+    /// Dragging a new window out of the toolbar.
+    Spawn {
+        tool: Tool,
+        /// Cursor offset from the item's center, in window units, so the grab
+        /// point stays under the cursor as the item grows.
+        grab: Vec2,
+        /// The layer dock box under the cursor, if any, as for a moved pane.
+        over: Option<usize>,
+    },
+}
 
 struct Drag {
     pane: usize,
@@ -102,6 +218,102 @@ fn dock_target(viewport: Vec2, t: f32, p: Vec2) -> Option<usize> {
     }
     let off = |r: &Rect| (p.y - (r.min.y + r.max.y) / 2.0).abs();
     (0..LAYER_COUNT).min_by(|&a, &b| off(&rects[a]).total_cmp(&off(&rects[b])))
+}
+
+/// Screen rects of the toolbar's tray and of each slot's item, with each item
+/// `lifts[i]` up: -1 hidden in the tray, 0 resting, 1 hovered. The tray is drawn
+/// over the items, so their tucked-in part never shows. Drawing and hit testing
+/// both use this.
+fn toolbar_layout(viewport: Vec2, lifts: &[f32]) -> (Rect, Vec<Rect>) {
+    let sizes: Vec<Vec2> = TOOLS.iter().map(|t| t.size() * TILE_SCALE).collect();
+    let row = sizes.iter().map(|s| s.x).sum::<f32>() + SLOT_GAP * (sizes.len() as f32 - 1.0);
+    let width = (row + 2.0 * TRAY_PAD).max(TRAY_MIN_WIDTH);
+    let tray_min = Vec2::new(
+        (viewport.x - width) / 2.0,
+        viewport.y - TRAY_MARGIN - TRAY_HEIGHT,
+    );
+    let tray = Rect {
+        min: tray_min,
+        max: tray_min + Vec2::new(width, TRAY_HEIGHT),
+    };
+    let mut x = tray.min.x + (width - row) / 2.0;
+    let items = sizes
+        .iter()
+        .zip(lifts)
+        .map(|(size, lift)| {
+            // Refilling (lift below 0) rises from below the tray's bottom edge,
+            // where the toolbar clips it.
+            let rest = tray.max.y - TILE_RAISE - size.y;
+            let y = mix(rest, tray.max.y, (-lift).max(0.0)) - TILE_LIFT * lift.max(0.0);
+            let min = Vec2::new(x, y);
+            x += size.x + SLOT_GAP;
+            Rect {
+                min,
+                max: min + *size,
+            }
+        })
+        .collect();
+    (tray, items)
+}
+
+/// The slot whose visible item is under `p`. The tray hides what it covers.
+fn item_at(viewport: Vec2, lifts: &[f32], p: Vec2) -> Option<usize> {
+    let (tray, items) = toolbar_layout(viewport, lifts);
+    // A slot is its whole column: from the item's top, or where it rests when
+    // that is higher, down through the tray, widened into half the gaps.
+    let (_, rest) = toolbar_layout(viewport, &vec![0.0; lifts.len()]);
+    items.iter().zip(&rest).position(|(r, rest)| {
+        let column = Rect {
+            min: Vec2::new(r.min.x - SLOT_GAP / 2.0, r.min.y.min(rest.min.y)),
+            max: Vec2::new(r.max.x + SLOT_GAP / 2.0, tray.max.y),
+        };
+        contains(&column, p)
+    })
+}
+
+/// How far a held item has grown for a cursor at height `mouse_y`, 0 (item
+/// sized) at the tray's top to 1 (full window) `SPAWN_RISE` above it.
+fn spawn_progress(tray_top: f32, mouse_y: f32) -> f32 {
+    ((tray_top - mouse_y) / SPAWN_RISE).clamp(0.0, 1.0)
+}
+
+/// Scale of the held item at growth `grow`, where `full` is the scale of a
+/// window on the camera layer.
+fn held_scale(grow: f32, full: f32) -> f32 {
+    mix(TILE_SCALE, full, grow)
+}
+
+/// Screen center of a held item: the grab point stays under the cursor.
+fn held_center(mouse: Vec2, grab: Vec2, scale: f32) -> Vec2 {
+    mouse - grab * scale
+}
+
+/// How much of the real window content shows at `scale`, 0 (miniature art) to 1.
+fn content_mix(scale: f32, full: f32) -> f32 {
+    ((scale / full - CONTENT_FROM) / CONTENT_FADE).clamp(0.0, 1.0)
+}
+
+fn resize_cursor(edge: ResizeEdge) -> CursorStyle {
+    match (edge.x, edge.y) {
+        (Some(_), None) => CursorStyle::ResizeLeftRight,
+        (None, _) => CursorStyle::ResizeUpDown,
+        (Some(Side::Min), Some(Side::Min)) | (Some(Side::Max), Some(Side::Max)) => {
+            CursorStyle::ResizeUpLeftDownRight
+        }
+        _ => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> Hsla {
+    let ch = |shift: u32| {
+        mix(
+            ((a >> shift) & 0xff) as f32,
+            ((b >> shift) & 0xff) as f32,
+            t,
+        )
+    };
+    rgb(((ch(16).round() as u32) << 16) | ((ch(8).round() as u32) << 8) | ch(0).round() as u32)
+        .into()
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -182,7 +394,16 @@ struct LayerCanvas {
     /// Edge markers on screen, which travel between their targets.
     sprites: Sprites,
     scene: Scene,
-    drag: Option<Drag>,
+    gesture: Option<Gesture>,
+    /// The pane part under the cursor while no gesture runs, for the cursor style.
+    hover: Option<Grip>,
+    /// The toolbar item under the cursor at the last move.
+    hover_slot: Option<usize>,
+    slots: [Slot; TOOLS.len()],
+    /// Growth of the held item during a spawn drag, 0 (miniature) to 1 (full).
+    spawn_grow: f32,
+    /// A cancelled item on its way back into its slot.
+    homing: Option<Homing>,
     menu: Option<ContextMenu>,
     meter: FrameMeter,
     /// `LAYER_MUX_BENCH=1`: animate continuously and log frame rate to stderr.
@@ -233,6 +454,49 @@ impl LayerCanvas {
         Vec2::new(f32::from(s.width) / 2.0, f32::from(s.height) / 2.0)
     }
 
+    fn dragging(&self) -> Option<&Drag> {
+        match &self.gesture {
+            Some(Gesture::Move(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Whether a window is being carried, moved or new, so the layer dock
+    /// breaks out to take it.
+    fn carrying(&self) -> bool {
+        matches!(self.gesture, Some(Gesture::Move(_) | Gesture::Spawn { .. }))
+    }
+
+    /// The layer dock box a carried window would drop onto.
+    fn dock_over(&self) -> Option<usize> {
+        match &self.gesture {
+            Some(Gesture::Move(d)) => d.over,
+            Some(Gesture::Spawn { over, .. }) => *over,
+            _ => None,
+        }
+    }
+
+    /// The pane being moved or resized.
+    fn active_pane(&self) -> Option<usize> {
+        match &self.gesture {
+            Some(Gesture::Move(d)) => Some(d.pane),
+            Some(Gesture::Resize { pane, .. }) => Some(*pane),
+            _ => None,
+        }
+    }
+
+    /// Scale of a window on the camera layer: the size a held item grows to.
+    fn full_scale(&self) -> f32 {
+        self.scene
+            .camera
+            .project(self.scene.camera.layer as f32)
+            .map_or(1.0, |p| p.scale)
+    }
+
+    fn lifts(&self) -> [f32; TOOLS.len()] {
+        std::array::from_fn(|i| self.slots[i].lift)
+    }
+
     fn on_left_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Menu items stop propagation, so reaching here with a menu open is an outside click.
         if self.menu.take().is_some() {
@@ -252,31 +516,60 @@ impl LayerCanvas {
                 .map(|p| p.layer)
             && layer != self.scene.camera.layer
         {
-            self.drag = None;
+            self.gesture = None;
             self.scene.camera.layer = layer;
             self.scene.raise(id);
             cx.notify();
             return;
         }
-        let Some(id) = self.scene.hit(screen) else {
+        let viewport = Self::center(window) * 2.0;
+        let (mouse, lifts) = (v(ev.position), self.lifts());
+        if let Some(i) = item_at(viewport, &lifts, mouse) {
+            let item = toolbar_layout(viewport, &lifts).1[i];
+            let grab = (mouse - (item.min + item.max) * 0.5) * (1.0 / TILE_SCALE);
+            self.gesture = Some(Gesture::Spawn {
+                tool: TOOLS[i],
+                grab,
+                over: None,
+            });
+            // A fresh copy rises out of the tray, as the next one in a stack.
+            self.slots[i].lift = -1.0;
+            self.spawn_grow = 0.0;
+            cx.notify();
+            return;
+        }
+        // The tray covers whatever pane lies under it.
+        if contains(&toolbar_layout(viewport, &lifts).0, mouse) {
+            return;
+        }
+        let Some((id, grip)) = self.scene.grip(screen) else {
             return;
         };
         self.scene.raise(id);
         let pane = self.scene.panes.iter().find(|p| p.id == id).unwrap();
         let scale = self.scene.camera.project(pane.z).map_or(1.0, |p| p.scale);
-        let grab = self.scene.camera.to_world(screen, scale) - pane.origin;
-        self.drag = Some(Drag {
-            pane: id,
-            grab,
-            start: pane.origin,
-            over: None,
-        });
+        self.gesture = match grip {
+            Grip::Move => Some(Gesture::Move(Drag {
+                pane: id,
+                grab: self.scene.camera.to_world(screen, scale) - pane.origin,
+                start: pane.origin,
+                over: None,
+            })),
+            Grip::Resize(edge) => Some(Gesture::Resize {
+                pane: id,
+                edge,
+                start_origin: pane.origin,
+                start_size: pane.size,
+                start_mouse: screen,
+            }),
+            Grip::Body => None,
+        };
         cx.notify();
     }
 
     fn on_right_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let at = v(ev.position);
-        self.drag = None;
+        self.gesture = None;
         self.menu = self.scene.hit(at - Self::center(window)).map(|pane| {
             self.scene.raise(pane);
             let vp = window.viewport_size();
@@ -300,30 +593,81 @@ impl LayerCanvas {
         if edge < PEEK_RADIUS + MARKER_INSET || !self.peeks.is_empty() {
             cx.notify();
         }
-        let Some(drag) = &mut self.drag else { return };
-        if ev.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
-            return;
-        }
         let c = Self::center(window);
         let screen = at - c;
-        drag.over = (self.dock > 0.5)
+        let Some(gesture) = &mut self.gesture else {
+            let lifts = self.lifts();
+            let slot = item_at(c * 2.0, &lifts, at);
+            let on_tray = contains(&toolbar_layout(c * 2.0, &lifts).0, at);
+            let hover = if slot.is_some() || on_tray {
+                None
+            } else {
+                self.scene.grip(screen).map(|(_, g)| g)
+            };
+            if hover != self.hover || slot != self.hover_slot {
+                self.hover = hover;
+                self.hover_slot = slot;
+                cx.notify();
+            }
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.gesture = None;
+            cx.notify();
+            return;
+        }
+        let dock_box = (self.dock > 0.5)
             .then(|| dock_target(c * 2.0, self.dock, at))
             .flatten();
-        let camera = self.scene.camera.clone();
-        if let Some(pane) = self.scene.pane_mut(drag.pane) {
-            let scale = camera.project(pane.z).map_or(1.0, |p| p.scale);
-            pane.origin = camera.to_world(screen, scale) - drag.grab;
-            pane.shown = pane.origin;
-            cx.notify();
+        match gesture {
+            Gesture::Move(drag) => {
+                drag.over = dock_box;
+                let camera = self.scene.camera.clone();
+                if let Some(pane) = self.scene.pane_mut(drag.pane) {
+                    let scale = camera.project(pane.z).map_or(1.0, |p| p.scale);
+                    pane.origin = camera.to_world(screen, scale) - drag.grab;
+                    pane.shown = pane.origin;
+                }
+            }
+            Gesture::Resize {
+                pane,
+                edge,
+                start_origin,
+                start_size,
+                start_mouse,
+            } => {
+                let camera = self.scene.camera.clone();
+                if let Some(pane) = self.scene.pane_mut(*pane) {
+                    let scale = camera.project(pane.z).map_or(1.0, |p| p.scale);
+                    let delta = (screen - *start_mouse) * (1.0 / scale);
+                    (pane.origin, pane.size) = resized(*start_origin, *start_size, *edge, delta);
+                    pane.shown = pane.origin;
+                }
+            }
+            Gesture::Spawn { over, .. } => *over = dock_box,
         }
+        cx.notify();
     }
 
     /// Dropping on the dock sends the pane to that layer at its pre-drag spot.
     /// It glides there from exactly what was on screen at the drop: shrunk,
     /// under the cursor, at the depth of the layer it left.
     fn on_left_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag.take() else { return };
+        let Some(gesture) = self.gesture.take() else {
+            return;
+        };
+        let drag = match gesture {
+            Gesture::Move(drag) => drag,
+            Gesture::Resize { .. } => {
+                cx.notify();
+                return;
+            }
+            Gesture::Spawn { tool, grab, over } => {
+                self.finish_spawn(tool, grab, over, v(ev.position), Self::center(window));
+                cx.notify();
+                return;
+            }
+        };
         let shrink = std::mem::replace(&mut self.shrink, 1.0);
         let Some(layer) = drag.over else {
             cx.notify();
@@ -342,6 +686,45 @@ impl LayerCanvas {
         self.scene
             .send_to_layer(drag.pane, layer, drag.start, shown, shrink);
         cx.notify();
+    }
+
+    /// Released over the tray the spawn is cancelled and the item flies back
+    /// to its slot. Anywhere else the new pane appears exactly where the item
+    /// was drawn, at that size, and keeps growing. Dropped on a layer dock box,
+    /// it then glides to that layer, centered in view there, as a moved pane
+    /// dropped on the dock does.
+    fn finish_spawn(&mut self, tool: Tool, grab: Vec2, over: Option<usize>, mouse: Vec2, c: Vec2) {
+        let full = self.full_scale();
+        let shrink = std::mem::replace(&mut self.shrink, 1.0);
+        let scale = held_scale(self.spawn_grow, full) * shrink;
+        let center = held_center(mouse, grab, scale);
+        self.spawn_grow = 0.0;
+        let (tray, _) = toolbar_layout(c * 2.0, &self.lifts());
+        if contains(&tray, mouse)
+            && let Some(slot) = TOOLS.iter().position(|t| *t == tool)
+        {
+            self.homing = Some(Homing {
+                tool,
+                slot,
+                center,
+                scale,
+            });
+            return;
+        }
+        let layer = self.scene.camera.layer;
+        let world = self.scene.camera.to_world(center - c, full);
+        let id = self
+            .scene
+            .spawn(layer, world, scale / full, tool.template());
+        self.scene.raise(id);
+        if let Some(target) = over
+            && let Some(pane) = self.scene.panes.iter().find(|p| p.id == id)
+        {
+            let origin = self.scene.camera.pan - pane.size * 0.5;
+            let (shown, shown_scale) = (pane.shown, pane.shown_scale);
+            self.scene
+                .send_to_layer(id, target, origin, shown, shown_scale);
+        }
     }
 
     /// The canvas holds still while the context menu is open, like a native
@@ -387,7 +770,7 @@ impl LayerCanvas {
         a: f32,
         highlight: bool,
     ) -> impl IntoElement {
-        let dragging = self.drag.as_ref().is_some_and(|d| d.pane == pane.id);
+        let dragging = self.active_pane() == Some(pane.id);
         let menu_target = self.menu.as_ref().is_some_and(|m| m.pane == pane.id);
         let border = if highlight || dragging || menu_target {
             rgb(0xb8b8b8)
@@ -408,8 +791,11 @@ impl LayerCanvas {
             .font_family(MONO)
             .child(
                 div()
+                    .h(px(TITLE_BAR * s))
+                    .flex()
+                    .items_center()
                     .px(px(6.0 * s))
-                    .py(px(3.0 * s))
+                    .bg(Hsla::from(rgb(0x141414)).opacity(a.clamp(0.0, 1.0).powf(0.35)))
                     .text_size(text_px(10.0 * s))
                     .text_color(tone(Tone::Dim).opacity(a))
                     .whitespace_nowrap()
@@ -787,7 +1173,7 @@ impl LayerCanvas {
 
     /// The layer gauge broken out into one drop box per layer.
     fn render_dock(&self, viewport: Vec2) -> impl IntoElement {
-        let over = self.drag.as_ref().and_then(|d| d.over);
+        let over = self.dock_over();
         let current = self.scene.camera.layer;
         let t = self.dock;
         div()
@@ -954,6 +1340,120 @@ impl LayerCanvas {
             }))
     }
 
+    /// The bottom toolbar: items sitting on a solid tray, poking a little above
+    /// it. Items are clipped at the tray's bottom edge, so a refilling item
+    /// rises up out of the tray. One flying home is not clipped: it is set back
+    /// down on the tray, into a slot whose copy has sunk away.
+    fn render_toolbar(
+        &self,
+        tray: Rect,
+        items: &[Rect],
+        homing: Option<impl IntoElement>,
+    ) -> impl IntoElement {
+        div()
+            .absolute()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(tray.min.x))
+                    .top(px(tray.min.y))
+                    .w(px(tray.max.x - tray.min.x))
+                    .h(px(tray.max.y - tray.min.y))
+                    .rounded(px(TRAY_RADIUS))
+                    .bg(rgb(0x161616))
+                    .border(px(1.0))
+                    .border_color(rgb(0x2e2e2e))
+                    .shadow_lg(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w_full()
+                    .h(px(tray.max.y))
+                    .overflow_hidden()
+                    .children(
+                        items
+                            .iter()
+                            .zip(TOOLS)
+                            .zip(self.slots)
+                            .map(|((r, tool), slot)| {
+                                self.render_item(tool, r.min, TILE_SCALE, 1.0, slot.lift.max(0.0))
+                            }),
+                    ),
+            )
+            .children(homing)
+    }
+
+    /// A tool's window at any size, from the miniature in the tray to the real
+    /// pane: one element that the bars of the miniature fade out of and the
+    /// real title and lines fade into. `s` is its screen scale, `full` the
+    /// scale of a finished window, and `hot` how bright its border is.
+    fn render_item(&self, tool: Tool, pos: Vec2, s: f32, full: f32, hot: f32) -> impl IntoElement {
+        let new = tool.template();
+        let content = content_mix(s, full);
+        let art = 1.0 - content;
+        let strip = mix_rgb(0x222222, 0x141414, content);
+        let title = new.titled(self.scene.next_id());
+        let layer = self.scene.camera.layer;
+        div()
+            .absolute()
+            .left(px(pos.x))
+            .top(px(pos.y))
+            .w(px(new.size.x * s))
+            .h(px(new.size.y * s))
+            .overflow_hidden()
+            .rounded(px(TILE_RADIUS * art))
+            .bg(mix_rgb(0x0e0e0e, 0x0a0a0a, content))
+            .border(px(1.0))
+            .border_color(mix_rgb(0x3a3a3a, 0xb8b8b8, hot))
+            .font_family(MONO)
+            .child(
+                div()
+                    .h(px(TITLE_BAR * s))
+                    .flex()
+                    .items_center()
+                    .px(px(6.0 * s))
+                    .bg(strip)
+                    .text_size(text_px(10.0 * s))
+                    .text_color(tone(Tone::Dim).opacity(content))
+                    .whitespace_nowrap()
+                    .border_b(px(1.0))
+                    .border_color(mix_rgb(0x222222, 0x2a2a2a, content))
+                    .when(content > 0.0, |d| d.child(format!("{title}  · L{layer}"))),
+            )
+            .when(content > 0.0, |d| {
+                d.child(
+                    div()
+                        .px(px(6.0 * s))
+                        .py(px(4.0 * s))
+                        .text_size(text_px(11.0 * s))
+                        .line_height(text_px(15.0 * s))
+                        .children(new.lines.iter().map(|(t, line)| {
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(tone(*t).opacity(content))
+                                .child(line.clone())
+                        })),
+                )
+            })
+            .when(art > 0.0, |d| {
+                d.children(tool.art().into_iter().enumerate().map(|(i, (frac, t))| {
+                    let top = TITLE_BAR + ART_TOP + ART_PITCH * i as f32;
+                    div()
+                        .absolute()
+                        .left(px(ART_PAD * s))
+                        .top(px(top * s))
+                        .w(px((new.size.x - 2.0 * ART_PAD) * frac * s))
+                        .h(px(ART_BAR * s))
+                        .rounded(px(ART_BAR * s / 2.0))
+                        .bg(tone(t).opacity(art * 0.8))
+                }))
+            })
+    }
+
     /// Bench mode: pan steadily and bounce the camera through every layer.
     fn drive_bench(&mut self, settled: bool) {
         self.scene.camera.pan.x += 1.5;
@@ -980,7 +1480,7 @@ impl Render for LayerCanvas {
             self.drive_bench(!moving);
         }
         let c = Self::center(window);
-        let dragged = self.drag.as_ref().map(|d| d.pane);
+        let dragged = self.dragging().map(|d| d.pane);
         let groups = self.marker_groups(c);
         let mouse = v(window.mouse_position());
         let peeking = self.update_peeks(&groups, c, mouse, dt);
@@ -990,28 +1490,103 @@ impl Render for LayerCanvas {
         });
         let targets = self.marker_targets(&groups, &border);
         let gliding = self.sprites.update(&targets, &border, dt);
-        let near_dock = self.drag.is_some() && mouse.x > c.x * 2.0 - DOCK_REACH;
+        let near_dock = self.carrying() && mouse.x > c.x * 2.0 - DOCK_REACH;
         let mut docking = ease(
             &mut self.dock,
             if near_dock { 1.0 } else { 0.0 },
             dt,
             DOCK_EASE,
         );
-        let over_box = self.drag.as_ref().is_some_and(|d| d.over.is_some());
+        let over_box = self.dock_over().is_some();
         let shrink_goal = if over_box {
             DOCK_SHRINK
         } else {
             1.0 - (1.0 - DOCK_NEAR_SHRINK) * self.dock
         };
         docking |= ease(&mut self.shrink, shrink_goal, dt, DOCK_EASE);
-        if moving || peeking || docking || gliding || self.bench {
+        let viewport = c * 2.0;
+        let full = self.full_scale();
+        let held = match self.gesture {
+            Some(Gesture::Spawn { tool, grab, .. }) => Some((tool, grab)),
+            _ => None,
+        };
+        let over_slot = if self.gesture.is_none() {
+            item_at(viewport, &self.lifts(), mouse)
+        } else {
+            None
+        };
+        let mut toolbar = false;
+        // A slot stays empty for its item while that item is held over the
+        // tray, about to be put back, or flying home: the fresh copy sinks.
+        let tray_now = toolbar_layout(viewport, &self.lifts()).0;
+        let putting_back = held
+            .filter(|_| contains(&tray_now, mouse))
+            .and_then(|(tool, _)| TOOLS.iter().position(|t| *t == tool));
+        let homing_slot = self.homing.as_ref().map(|h| h.slot);
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            let goal = if homing_slot == Some(i) || putting_back == Some(i) {
+                -1.0
+            } else if over_slot == Some(i) {
+                1.0
+            } else {
+                0.0
+            };
+            toolbar |= ease(&mut slot.lift, goal, dt, SLOT_EASE);
+        }
+        let (tray, items) = toolbar_layout(viewport, &self.lifts());
+        let grow_goal = if held.is_some() {
+            spawn_progress(tray.min.y, mouse.y)
+        } else {
+            0.0
+        };
+        toolbar |= ease(&mut self.spawn_grow, grow_goal, dt, SPAWN_EASE);
+        if let Some(h) = &mut self.homing {
+            let rest = toolbar_layout(viewport, &[0.0; TOOLS.len()]).1[h.slot];
+            let goal = (rest.min + rest.max) * 0.5;
+            let moved = [
+                ease(&mut h.center.x, goal.x, dt, HOME_EASE),
+                ease(&mut h.center.y, goal.y, dt, HOME_EASE),
+                ease(&mut h.scale, TILE_SCALE, dt, HOME_EASE),
+            ];
+            if moved.contains(&true) {
+                toolbar = true;
+            } else {
+                // Landed exactly at rest: the slot takes over drawing it.
+                self.slots[h.slot].lift = 0.0;
+                self.homing = None;
+                toolbar = true;
+            }
+        }
+        if moving || peeking || docking || gliding || toolbar || self.bench {
             window.request_animation_frame();
         }
 
         let camera = self.scene.camera.clone();
+        let cursor = match &self.gesture {
+            Some(Gesture::Resize { edge, .. }) => resize_cursor(*edge),
+            Some(_) => CursorStyle::Arrow,
+            None => match self.hover {
+                Some(Grip::Resize(edge)) if self.menu.is_none() => resize_cursor(edge),
+                _ => CursorStyle::Arrow,
+            },
+        };
+        let item_top_left =
+            |tool: Tool, center: Vec2, scale: f32| center - tool.size() * (0.5 * scale);
+        // Near the layer dock the held window shrinks toward the cursor like a
+        // moved pane, keeping its content: it is a window, not a tray item.
+        let held_item = held.map(|(tool, grab)| {
+            let scale = held_scale(self.spawn_grow, full) * self.shrink;
+            let pos = item_top_left(tool, held_center(mouse, grab, scale), scale);
+            self.render_item(tool, pos, scale, full * self.shrink, 1.0)
+        });
+        let homing_item = self.homing.as_ref().map(|h| {
+            let pos = item_top_left(h.tool, h.center, h.scale);
+            self.render_item(h.tool, pos, h.scale, full, 1.0)
+        });
 
         div()
             .size_full()
+            .cursor(cursor)
             .relative()
             .overflow_hidden()
             .bg(rgb(0x000000))
@@ -1057,18 +1632,20 @@ impl Render for LayerCanvas {
                     self.render_pane(pane, pos, proj.scale * self.shrink, proj.alpha, false)
                 },
             ))
+            .child(self.render_toolbar(tray, &items, homing_item))
+            .children(held_item)
             .child(
                 div()
                     .absolute()
                     .left(px(16.0))
                     .right(px(16.0))
-                    .bottom(px(12.0))
+                    .top(px(12.0))
                     .flex()
                     .justify_between()
                     .font_family(MONO)
                     .text_size(px(10.0))
                     .text_color(rgb(0x5a5a5a))
-                    .child("two-finger scroll  pan   ·   pinch  change layer   ·   drag  move   ·   right-click  layer menu")
+                    .child("two-finger scroll  pan   ·   pinch  change layer   ·   drag title  move   ·   drag edge  resize   ·   drag from the tray  new window   ·   right-click  layer menu")
                     .child(format!("{:.0} fps  worst {:.1}ms", self.meter.fps, self.meter.worst_ms)),
             )
             .children(self.menu.as_ref().map(|m| self.render_menu(m, cx)))
@@ -1125,8 +1702,13 @@ fn main() {
             |_, cx| {
                 cx.new(|_| LayerCanvas {
                     scene: seed::scene(),
-                    drag: None,
                     menu: None,
+                    gesture: None,
+                    hover: None,
+                    hover_slot: None,
+                    slots: [Slot::default(); TOOLS.len()],
+                    spawn_grow: 0.0,
+                    homing: None,
                     meter: FrameMeter::new(),
                     bench,
                     peeks: HashMap::new(),
@@ -1150,6 +1732,106 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEWPORT: Vec2 = Vec2::new(1400.0, 900.0);
+
+    fn item(lift: f32) -> (Rect, Rect) {
+        let (tray, items) = toolbar_layout(VIEWPORT, &[lift]);
+        (tray, items[0])
+    }
+
+    #[test]
+    fn a_resting_item_sits_on_the_tray_raised_off_its_bottom_and_pokes_above_it() {
+        let (tray, rest) = item(0.0);
+        assert!(rest.min.y < tray.min.y, "the top pokes above the tray");
+        assert!(rest.max.y < tray.max.y, "raised off the tray's bottom");
+        assert!(rest.max.y > tray.min.y, "it sits on the tray");
+        assert!(tray.max.y <= VIEWPORT.y);
+        assert!(tray.max.x - tray.min.x >= TRAY_MIN_WIDTH);
+    }
+
+    #[test]
+    fn a_hovered_item_sits_higher_and_a_refilling_one_is_hidden() {
+        let (tray, rest) = item(0.0);
+        let (_, hovered) = item(1.0);
+        let (_, hidden) = item(-1.0);
+        assert!(hovered.min.y < rest.min.y);
+        assert_eq!(hovered.max.x - hovered.min.x, rest.max.x - rest.min.x);
+        assert!(hidden.min.y >= tray.max.y, "fully below the tray's bottom");
+    }
+
+    #[test]
+    fn an_item_grabs_from_its_top_down_through_the_bottom_of_the_tray() {
+        let (tray, rest) = item(0.0);
+        let x = (rest.min.x + rest.max.x) / 2.0;
+        let at = |y: f32| item_at(VIEWPORT, &[0.0], Vec2::new(x, y));
+        assert_eq!(at(rest.min.y + 1.0), Some(0), "its top");
+        assert_eq!(at(tray.max.y - 1.0), Some(0), "below it, in the tray");
+        assert_eq!(at(rest.min.y - 4.0), None, "above it");
+        assert_eq!(
+            item_at(
+                VIEWPORT,
+                &[0.0],
+                Vec2::new(tray.min.x + 2.0, tray.max.y - 4.0)
+            ),
+            None,
+            "the tray's empty end"
+        );
+    }
+
+    #[test]
+    fn a_held_item_reaches_full_size_spawn_rise_above_the_tray() {
+        let top = 800.0;
+        assert_eq!(spawn_progress(top, top + 10.0), 0.0);
+        assert_eq!(spawn_progress(top, top - SPAWN_RISE), 1.0);
+        assert_eq!(spawn_progress(top, top - SPAWN_RISE * 3.0), 1.0);
+        assert_eq!(held_scale(0.0, 0.8), TILE_SCALE);
+        assert!((held_scale(1.0, 0.8) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_grab_point_stays_under_the_cursor_as_the_item_grows() {
+        let mouse = Vec2::new(700.0, 500.0);
+        let grab = Vec2::new(40.0, -20.0);
+        for scale in [TILE_SCALE, 0.5, 1.0] {
+            let center = held_center(mouse, grab, scale);
+            assert_eq!(center + grab * scale, mouse);
+        }
+    }
+
+    #[test]
+    fn dropping_spawns_centered_where_the_item_was_drawn() {
+        let mut scene = seed::scene();
+        let c = VIEWPORT * 0.5;
+        let full = scene
+            .camera
+            .project(scene.camera.layer as f32)
+            .unwrap()
+            .scale;
+        let scale = held_scale(0.4, full);
+        let center = held_center(Vec2::new(600.0, 300.0), Vec2::new(30.0, 10.0), scale);
+        let world = scene.camera.to_world(center - c, full);
+        let layer = scene.camera.layer;
+        let id = scene.spawn(layer, world, scale / full, Tool::Terminal.template());
+        let (pane, proj) = scene
+            .visible()
+            .into_iter()
+            .find(|(p, _)| p.id == id)
+            .unwrap();
+        let drawn = pane.size * (proj.scale * pane.shown_scale);
+        let top_left = c + scene.camera.to_screen(pane.shown, proj.scale);
+        let drawn_center = top_left + drawn * 0.5;
+        assert!((drawn_center.x - center.x).abs() < 0.01);
+        assert!((drawn_center.y - center.y).abs() < 0.01);
+        assert!((drawn.x - Tool::Terminal.size().x * scale).abs() < 0.01);
+    }
+
+    #[test]
+    fn real_content_fades_in_only_once_the_item_is_well_grown() {
+        assert_eq!(content_mix(TILE_SCALE, 1.0), 0.0);
+        assert_eq!(content_mix(CONTENT_FROM, 1.0), 0.0);
+        assert_eq!(content_mix(1.0, 1.0), 1.0);
+    }
 
     #[test]
     fn the_gap_between_dock_boxes_still_targets_the_nearest_box() {
