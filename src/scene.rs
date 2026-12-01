@@ -244,6 +244,12 @@ impl Scene {
         self.hit_where(screen, Projection::interactive)
     }
 
+    /// The front-most pane under a point on any layer still ahead of the camera,
+    /// however faint. For reaching into deep layers rather than grabbing.
+    pub fn hit_visible(&self, screen: Vec2) -> Option<usize> {
+        self.hit_where(screen, |proj| proj.scale <= 1.15)
+    }
+
     fn hit_where(&self, screen: Vec2, keep: impl Fn(&Projection) -> bool) -> Option<usize> {
         self.visible()
             .into_iter()
@@ -518,6 +524,25 @@ mod tests {
         };
         assert_eq!(bar.distance(Vec2::new(940.0, 200.0)), 60.0);
         assert_eq!(bar.distance(Vec2::new(1000.0, 340.0)), 40.0);
+    }
+
+    #[test]
+    fn a_faint_deep_pane_is_reachable_but_not_grabbable() {
+        let deep = Pane {
+            id: 7,
+            title: String::new(),
+            lines: vec![],
+            origin: Vec2::new(-50.0, -50.0),
+            size: Vec2::new(100.0, 100.0),
+            layer: LAYER_COUNT - 1,
+            z: (LAYER_COUNT - 1) as f32,
+        };
+        let scene = Scene {
+            panes: vec![deep],
+            camera: Camera::default(),
+        };
+        assert_eq!(scene.hit(Vec2::default()), None);
+        assert_eq!(scene.hit_visible(Vec2::default()), Some(7));
     }
 
     #[test]

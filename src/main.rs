@@ -154,6 +154,24 @@ impl LayerCanvas {
             return;
         }
         let screen = v(ev.position) - Self::center(window);
+        // Double-clicking a pane on another layer moves to that layer, without
+        // panning, and puts the pane on top of its layer.
+        if ev.click_count >= 2
+            && let Some(id) = self.scene.hit_visible(screen)
+            && let Some(layer) = self
+                .scene
+                .panes
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.layer)
+            && layer != self.scene.camera.layer
+        {
+            self.drag = None;
+            self.scene.camera.layer = layer;
+            self.scene.raise(id);
+            cx.notify();
+            return;
+        }
         let Some(id) = self.scene.hit(screen) else {
             return;
         };
