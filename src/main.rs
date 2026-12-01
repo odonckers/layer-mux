@@ -13,8 +13,7 @@ use gpui::{
 };
 use markers::{Border, Sprite, Sprites, Target};
 use scene::{
-    EdgeMarker, LAYER_COUNT, LayerMove, Marker, PANE_EASE, Rect, Scene, Tone, Vec2, cluster, ease,
-    edge_marker,
+    EdgeMarker, LAYER_COUNT, LayerMove, Marker, Rect, Scene, Tone, Vec2, cluster, ease, edge_marker,
 };
 
 const MONO: &str = "Menlo";
@@ -31,13 +30,19 @@ const DOCK_SHRINK: f32 = 0.35;
 /// An edge bar spans this fraction of its pane's span along the edge.
 const MARKER_LENGTH: f32 = 0.7;
 /// Edge marker opacity at full strength.
-const MARKER_BRIGHTNESS: f32 = 0.55;
+const MARKER_BRIGHTNESS: f32 = 1.0;
+/// Edge markers share the peek box's border color, so a box reads as growing
+/// out of its marker.
+const MARKER_COLOR: u32 = 0x5a5a5a;
+/// Lightness of the marker grey and of the open box's fill.
+const MARKER_LIGHTNESS: f32 = 0x5a as f32 / 255.0;
+const BOX_LIGHTNESS: f32 = 0x0c as f32 / 255.0;
 /// Edge markers sit this far inside the window edge.
 const MARKER_INSET: f32 = 6.0;
-/// A peek preview pops out once the cursor is this close to a marker.
-const PEEK_RADIUS: f32 = 35.0;
-/// Previews move at the same speed as panes gliding between layers.
-const PEEK_EASE: f32 = PANE_EASE;
+/// A marker opens into its peek box once the cursor is this close to it.
+const PEEK_RADIUS: f32 = 80.0;
+/// How fast a marker grows into its peek box and shrinks back (1/s).
+const PEEK_EASE: f32 = 20.0;
 /// Markers closer than this merge into one group, led by the nearest pane.
 const MARKER_CLUSTER_GAP: f32 = 16.0;
 /// Largest each preview in a group of two or more is drawn, and their spacing.
@@ -45,10 +50,10 @@ const PEEK_GROUP_MAX: Vec2 = Vec2::new(140.0, 90.0);
 const PEEK_GROUP_GAP: f32 = 8.0;
 /// Largest a peek preview is drawn.
 const PEEK_MAX: Vec2 = Vec2::new(200.0, 125.0);
-/// Preview scale at the start of its pop, growing to full as it snaps out.
-const PEEK_POP_FROM: f32 = 0.7;
-/// Space between a fully shown peek preview and the window edge.
-const PEEK_GAP: f32 = 14.0;
+/// Space between an open peek box and the window edge, and inside it around
+/// its previews.
+const PEEK_GAP: f32 = 4.0;
+const PEEK_BOX_PAD: f32 = 16.0;
 
 struct Drag {
     pane: usize,
@@ -97,6 +102,10 @@ fn dock_target(viewport: Vec2, t: f32, p: Vec2) -> Option<usize> {
     }
     let off = |r: &Rect| (p.y - (r.min.y + r.max.y) / 2.0).abs();
     (0..LAYER_COUNT).min_by(|&a, &b| off(&rects[a]).total_cmp(&off(&rects[b])))
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 fn contains(r: &Rect, p: Vec2) -> bool {
@@ -461,9 +470,9 @@ impl LayerCanvas {
             .collect()
     }
 
-    /// Where each preview of a group sits while it is `peek` of the way out:
-    /// lined up along the marker's edge, nearest the marker first.
-    fn peek_layout(&self, group: &[OffscreenPane], c: Vec2, peek: f32) -> Vec<(usize, Vec2, f32)> {
+    /// The open peek box of a group, and where each of its previews sits:
+    /// lined up along the marker's edge, in the order they lie along it.
+    fn peek_box(&self, group: &[OffscreenPane], c: Vec2) -> (Rect, Vec<(usize, Vec2, f32)>) {
         let lead = &group[0];
         let dir = lead.marker.shape.dir();
         let view_max = c * 2.0 - Vec2::new(MARKER_INSET, MARKER_INSET);
@@ -472,9 +481,6 @@ impl LayerCanvas {
         } else {
             PEEK_GROUP_MAX
         };
-        let pop = PEEK_POP_FROM + (1.0 - PEEK_POP_FROM) * peek;
-        // How far the previews have slid in from behind the edge, in preview lengths.
-        let depth = -0.3 + peek * 0.3;
         // Left and right edges (and corners) stack previews downward; top and
         // bottom edges line them up across.
         let vertical = dir.x != 0.0;
@@ -487,8 +493,7 @@ impl LayerCanvas {
                     .proj
                     .scale
                     .min(max.x / pane.size.x)
-                    .min(max.y / pane.size.y)
-                    * pop;
+                    .min(max.y / pane.size.y);
                 Some((
                     m.id,
                     pane.size * scale,
@@ -500,28 +505,55 @@ impl LayerCanvas {
         items.sort_by(|a, b| a.3.total_cmp(&b.3));
         let total = items.iter().map(|i| along(i.1)).sum::<f32>()
             + PEEK_GROUP_GAP * items.len().saturating_sub(1) as f32;
-        let hi = along(view_max);
-        let mut at = (along(lead.marker.shape.midpoint()) - total / 2.0)
-            .clamp(MARKER_INSET, (hi - total).max(MARKER_INSET));
-        let inward = |dir: f32, len: f32, max: f32| {
+        let thickness = items
+            .iter()
+            .map(|i| if vertical { i.1.x } else { i.1.y })
+            .fold(0.0, f32::max);
+        let inset = MARKER_INSET + PEEK_GAP + PEEK_BOX_PAD;
+        let lo = along(lead.marker.shape.midpoint()) - total / 2.0;
+        let start = lo.clamp(
+            inset,
+            (along(view_max) - PEEK_GAP - PEEK_BOX_PAD - total).max(inset),
+        );
+        // The content strip's near side hugs the marker's edge.
+        let cross = |dir: f32, max: f32| {
             if dir > 0.0 {
-                max - PEEK_GAP - len * (1.0 + depth)
+                max - PEEK_GAP - PEEK_BOX_PAD - thickness
             } else {
-                MARKER_INSET + PEEK_GAP + len * depth
+                inset
             }
         };
-        items
+        let content_min = if vertical {
+            Vec2::new(cross(dir.x, view_max.x), start)
+        } else {
+            Vec2::new(start, cross(dir.y, view_max.y))
+        };
+        let mut at = start;
+        let placed = items
             .into_iter()
             .map(|(id, size, scale, _)| {
                 let pos = if vertical {
-                    Vec2::new(inward(dir.x, size.x, view_max.x), at)
+                    Vec2::new(content_min.x + (thickness - size.x) / 2.0, at)
                 } else {
-                    Vec2::new(at, inward(dir.y, size.y, view_max.y))
+                    Vec2::new(at, content_min.y + (thickness - size.y) / 2.0)
                 };
                 at += along(size) + PEEK_GROUP_GAP;
                 (id, pos, scale)
             })
-            .collect()
+            .collect();
+        let content = if vertical {
+            Vec2::new(thickness, total)
+        } else {
+            Vec2::new(total, thickness)
+        };
+        let pad = Vec2::new(PEEK_BOX_PAD, PEEK_BOX_PAD);
+        (
+            Rect {
+                min: content_min - pad,
+                max: content_min + content + pad,
+            },
+            placed,
+        )
     }
 
     /// Ease each group's peek: out while the cursor is near any of its markers,
@@ -543,26 +575,7 @@ impl LayerCanvas {
                 && group
                     .iter()
                     .any(|m| m.marker.shape.distance(mouse) < PEEK_RADIUS);
-            let over_previews = peek > 0.5
-                && self
-                    .peek_layout(group, c, 1.0)
-                    .into_iter()
-                    .any(|(id, pos, scale)| {
-                        let size = self
-                            .scene
-                            .panes
-                            .iter()
-                            .find(|p| p.id == id)
-                            .map_or(Vec2::default(), |p| p.size * scale);
-                        let pad = PEEK_GROUP_GAP;
-                        contains(
-                            &Rect {
-                                min: pos - Vec2::new(pad, pad),
-                                max: pos + size + Vec2::new(pad, pad),
-                            },
-                            mouse,
-                        )
-                    });
+            let over_previews = peek > 0.5 && contains(&self.peek_box(group, c).0, mouse);
             let goal = if near_marker || over_previews {
                 1.0
             } else {
@@ -583,12 +596,10 @@ impl LayerCanvas {
             .iter()
             .map(|group| {
                 let m = &group[0];
-                let peek = self.peeks.get(&m.id).copied().unwrap_or(0.0);
                 let alpha = (MARKER_BRIGHTNESS
                     * m.proj.alpha.max(0.3)
                     * (1.2 - m.distance / 3000.0).clamp(0.35, 1.0)
-                    * m.marker.fade
-                    + 0.3 * peek)
+                    * m.marker.fade)
                     .min(1.0);
                 let half = match m.marker.shape {
                     EdgeMarker::Bar { from, to, .. } => {
@@ -618,12 +629,16 @@ impl LayerCanvas {
     ) -> Vec<AnyElement> {
         const HIT: f32 = 6.0;
         let lead = sprite.lead;
+        // While its group peeks, the marker is drawn as the growing box instead.
+        if lead.is_some_and(|id| self.peeks.contains_key(&id)) {
+            return Vec::new();
+        }
         let pad = if sprite.half < 0.5 {
             sprite.thick * 0.75
         } else {
             sprite.thick / 2.0
         };
-        let color = Hsla::from(rgb(0xffffff)).opacity(sprite.alpha);
+        let color = Hsla::from(rgb(MARKER_COLOR)).opacity(sprite.alpha);
         border
             .pieces(sprite.s, sprite.half)
             .into_iter()
@@ -654,45 +669,120 @@ impl LayerCanvas {
             .collect()
     }
 
-    /// Minified previews of a group's panes that pop out from its marker's edge
-    /// while the group is peeking. Clicking one flies to that pane.
+    /// The marker's current rect on screen, so its peek box can grow out of it.
+    fn marker_rect(&self, m: &OffscreenPane, border: &Border) -> Rect {
+        let sprite = self.sprites.list.iter().find(|sp| sp.lead == Some(m.id));
+        let (pieces, pad) = match sprite {
+            Some(sp) => (border.pieces(sp.s, sp.half), sp.thick / 2.0),
+            None => {
+                let mid = m.marker.shape.midpoint();
+                (vec![(mid, mid)], 2.0)
+            }
+        };
+        let (mut min, mut max) = (pieces[0].0, pieces[0].0);
+        for (a, b) in pieces {
+            for p in [a, b] {
+                min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
+                max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
+            }
+        }
+        Rect {
+            min: min - Vec2::new(pad, pad),
+            max: max + Vec2::new(pad, pad),
+        }
+    }
+
+    /// A group's marker grown into a box, like a layer dock box, with its
+    /// panes minified inside. The box grows out of the marker as the group
+    /// peeks and shrinks back into it. Its panes sit still at their open
+    /// positions and the growing box reveals them, so nothing re-lays out
+    /// text while it animates. Clicking a preview flies to that pane.
     fn render_peeks(
         &self,
         group: &[OffscreenPane],
         c: Vec2,
+        border: &Border,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(peek) = self.peeks.get(&group[0].id).copied() else {
-            return Vec::new();
+    ) -> Option<AnyElement> {
+        let lead = group[0].id;
+        let t = self.peeks.get(&lead).copied()?;
+        let (open, items) = self.peek_box(group, c);
+        let from = self.marker_rect(&group[0], border);
+        let rect = Rect {
+            min: from.min + (open.min - from.min) * t,
+            max: from.max + (open.max - from.max) * t,
         };
-        self.peek_layout(group, c, peek)
-            .into_iter()
-            .filter_map(|(id, pos, scale)| {
-                let pane = self.scene.panes.iter().find(|p| p.id == id)?;
-                let size = pane.size * scale;
-                Some(
-                    div()
-                        .id(("peek", id))
-                        .absolute()
-                        .left(px(pos.x))
-                        .top(px(pos.y))
-                        .w(px(size.x))
-                        .h(px(size.y))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.menu = None;
-                                this.scene.fly_to(id);
-                                cx.notify();
-                            }),
-                        )
-                        .child(self.render_pane(pane, Vec2::default(), scale, peek * 0.95, true))
-                        .into_any_element(),
+        let size = rect.max - rect.min;
+        let thick = (from.max.x - from.min.x).min(from.max.y - from.min.y);
+        let content_alpha = ((t - 0.2) / 0.6).clamp(0.0, 1.0);
+        // One object: the marker's grey outline stays throughout, and the fill
+        // is the box's dark from the moment it opens until it has shrunk back
+        // to the marker's own thickness. Only that last sliver turns grey.
+        let marker_alpha = self
+            .sprites
+            .list
+            .iter()
+            .find(|sp| sp.lead == Some(lead))
+            .map_or(MARKER_BRIGHTNESS, |sp| sp.alpha);
+        let edge_alpha = marker_alpha + (1.0 - marker_alpha) * t;
+        let darken = (t / 0.06).min(1.0);
+        let fill = gpui::hsla(
+            0.0,
+            0.0,
+            mix(MARKER_LIGHTNESS, BOX_LIGHTNESS, darken),
+            mix(marker_alpha, 0.94, darken),
+        );
+        let previews = items.into_iter().filter_map(|(id, pos, scale)| {
+            let pane = self.scene.panes.iter().find(|p| p.id == id)?;
+            let at = pos - rect.min;
+            let size = pane.size * scale;
+            Some(
+                div()
+                    .id(("peek", id))
+                    .absolute()
+                    .left(px(at.x))
+                    .top(px(at.y))
+                    .w(px(size.x))
+                    .h(px(size.y))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.menu = None;
+                            this.scene.fly_to(id);
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.render_pane(pane, Vec2::default(), scale, content_alpha, false)),
+            )
+        });
+        Some(
+            div()
+                .id(("peek-box", lead))
+                .absolute()
+                .left(px(rect.min.x))
+                .top(px(rect.min.y))
+                .w(px(size.x))
+                .h(px(size.y))
+                .overflow_hidden()
+                .rounded(px(thick / 2.0 + (8.0 - thick / 2.0) * t))
+                .border(px(1.0))
+                .border_color(Hsla::from(rgb(MARKER_COLOR)).opacity(edge_alpha))
+                .bg(fill)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.menu = None;
+                        this.scene.fly_to(lead);
+                        cx.notify();
+                    }),
                 )
-            })
-            .collect()
+                .when(content_alpha > 0.0, |d| d.children(previews))
+                .into_any_element(),
+        )
     }
 
     /// The layer gauge broken out into one drop box per layer.
@@ -949,7 +1039,7 @@ impl Render for LayerCanvas {
                     }),
             )
             .children(self.sprites.list.iter().flat_map(|sp| self.render_sprite(sp, &border, cx)))
-            .children(groups.iter().flat_map(|g| self.render_peeks(g, c, cx)))
+            .children(groups.iter().filter_map(|g| self.render_peeks(g, c, &border, cx)))
             .child(
                 div()
                     .absolute()
