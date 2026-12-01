@@ -19,8 +19,8 @@ This is a spike. It exists to try out how layered navigation looks and feels bef
 
 | Input | Action |
 | --- | --- |
-| Drag a pane's title bar | Move it on its layer and put it on top. Panes it runs into slide out of the way. Clicking the body only puts it on top |
-| Drag an edge or corner of a pane | Resize it. Panes have a minimum size |
+| Drag a pane's title bar | Move it on its layer and put it on top. It floats over other panes while held; let go over one and it lands in the nearest free spot, leaving the others where they are. Clicking the body only puts it on top |
+| Drag an edge or corner of a pane | Resize it. An edge stops a gap short of a neighbouring pane instead of pushing it. Panes have a minimum size |
 | Drag a pane on another layer from anywhere | Move it. Panes off the current layer have no resize edges, so they are easy to grab |
 | Drag a pane to the right edge | The layer list breaks out into drop boxes. Drop on a box to send the pane to that layer at the position it had before the drag. Dropping on the current layer's box puts it back |
 | Two-finger click (right-click) a pane | Open a menu: bring forward, send backward, bring to front, send to back |

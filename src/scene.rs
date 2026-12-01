@@ -389,14 +389,12 @@ impl LayerMove {
     }
 }
 
-/// Which pane, if any, the user is acting on when a layer settles.
+/// Which pane, if any, was just put down when a layer settles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
-    /// Nothing in hand.
+    /// Nothing was put down.
     Rest,
-    /// Under the cursor: it stays exactly put and shoves others aside.
-    Held(usize),
-    /// Just placed: it steps clear of the panes already there.
+    /// Just placed: it steps clear of the panes already there, which stay.
     Released(usize),
 }
 
@@ -527,16 +525,11 @@ impl Scene {
     }
 
     /// Keep panes on each layer from overlapping, with `PANE_GAP` between
-    /// them, while leaving them wherever they were put. A `Held` pane never
-    /// moves and shoves the others the shortest way clear. A `Released` pane
-    /// is the one that steps clear instead. Only `origin` changes; `shown`
-    /// glides after it.
+    /// them, while leaving them wherever they were put. A `Released` pane
+    /// takes the free spot nearest where it was dropped; the panes already
+    /// there never move for it. Only `origin` changes; `shown` glides after it.
     pub fn settle(&mut self, focus: Focus) {
-        let rank = |p: &Pane| match focus {
-            Focus::Held(id) if id == p.id => 0,
-            Focus::Released(id) if id == p.id => 2,
-            _ => 1,
-        };
+        let rank = |p: &Pane| u8::from(focus == Focus::Released(p.id));
         for layer in 0..LAYER_COUNT {
             let mut order: Vec<usize> = (0..self.panes.len())
                 .filter(|&i| self.panes[i].layer == layer)
@@ -545,11 +538,52 @@ impl Scene {
             let mut placed: Vec<Rect> = Vec::with_capacity(order.len());
             for i in order {
                 let pane = &mut self.panes[i];
-                if focus != Focus::Held(pane.id) {
-                    pane.origin = nearest_free(pane.origin, pane.size, &placed);
-                }
+                pane.origin = nearest_free(pane.origin, pane.size, &placed);
                 placed.push(pane.rect());
             }
+        }
+    }
+
+    /// Resize pane `id` from its size at the start of the drag by dragging
+    /// `edge` a world `delta`, as far as it goes before an edge comes within
+    /// `PANE_GAP` of another pane on its layer. Blocked on one axis, the edge
+    /// still slides along the other, so neighbours never get pushed.
+    pub fn resize(&mut self, id: usize, start: (Vec2, Vec2), edge: ResizeEdge, delta: Vec2) {
+        let Some(layer) = self.panes.iter().find(|p| p.id == id).map(|p| p.layer) else {
+            return;
+        };
+        let others: Vec<Rect> = self
+            .panes
+            .iter()
+            .filter(|p| p.layer == layer && p.id != id)
+            .map(Pane::rect)
+            .collect();
+        let fits = |d: Vec2| {
+            let (o, s) = resized(start.0, start.1, edge, d);
+            is_free(o, s, &others)
+        };
+        // The furthest fraction of `step` beyond `base` that still fits. Growth
+        // only ever adds overlap, so the fitting fractions form one range.
+        let reach = |base: Vec2, step: Vec2| -> Vec2 {
+            if fits(base + step) {
+                return base + step;
+            }
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..24 {
+                let mid = (lo + hi) / 2.0;
+                if fits(base + step * mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            base + step * lo
+        };
+        let x = reach(Vec2::default(), Vec2::new(delta.x, 0.0));
+        let d = reach(x, Vec2::new(0.0, delta.y));
+        if let Some(pane) = self.pane_mut(id) {
+            (pane.origin, pane.size) = resized(start.0, start.1, edge, d);
+            pane.shown = pane.origin;
         }
     }
 
@@ -1442,7 +1476,6 @@ mod tests {
         let id = scene.panes.iter().find(|p| p.layer == 0).unwrap().id;
         let far = Vec2::new(3000.0, 2500.0);
         scene.pane_mut(id).unwrap().origin = far;
-        scene.settle(Focus::Held(id));
         scene.settle(Focus::Released(id));
         assert_eq!(by_id(&scene, id).origin, far);
     }
@@ -1460,15 +1493,51 @@ mod tests {
     }
 
     #[test]
-    fn a_held_pane_stays_put_and_shoves_its_neighbours_aside() {
+    fn a_pane_dropped_across_several_lands_clear_of_all_and_none_of_them_move() {
         let mut scene = scene_of(vec![
-            boxed(0, 0, -150.0, -100.0, 300.0, 200.0),
-            boxed(1, 0, 174.0, -100.0, 300.0, 200.0),
+            boxed(0, 0, -400.0, -100.0, 300.0, 200.0),
+            boxed(1, 0, 0.0, -100.0, 300.0, 200.0),
+            boxed(2, 0, -250.0, -50.0, 300.0, 200.0),
         ]);
-        let grabbed = Vec2::new(-100.0, -90.0);
-        scene.pane_mut(1).unwrap().origin = grabbed;
-        scene.settle(Focus::Held(1));
-        assert_eq!(by_id(&scene, 1).origin, grabbed);
+        scene.settle(Focus::Released(2));
+        assert_eq!(by_id(&scene, 0).origin, Vec2::new(-400.0, -100.0));
+        assert_eq!(by_id(&scene, 1).origin, Vec2::new(0.0, -100.0));
+        assert_no_overlap(&scene);
+    }
+
+    fn right(scene: &mut Scene, id: usize, dx: f32, dy: f32) {
+        let p = by_id(scene, id);
+        let start = (p.origin, p.size);
+        let edge = ResizeEdge {
+            x: Some(Side::Max),
+            y: Some(Side::Max),
+        };
+        scene.resize(id, start, edge, Vec2::new(dx, dy));
+    }
+
+    #[test]
+    fn a_resized_edge_stops_a_gap_short_of_a_neighbour_without_pushing_it() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, 0.0, 0.0, 300.0, 200.0),
+            boxed(1, 0, 400.0, 0.0, 300.0, 200.0),
+        ]);
+        right(&mut scene, 0, 500.0, 0.0);
+        let (grown, neighbour) = (by_id(&scene, 0), by_id(&scene, 1));
+        assert_eq!(neighbour.origin, Vec2::new(400.0, 0.0));
+        let gap = clearance(grown, neighbour);
+        assert!((gap - PANE_GAP).abs() < 0.1, "{gap}");
+    }
+
+    #[test]
+    fn a_blocked_corner_still_slides_along_the_free_axis() {
+        let mut scene = scene_of(vec![
+            boxed(0, 0, 0.0, 0.0, 300.0, 200.0),
+            boxed(1, 0, 400.0, 0.0, 300.0, 200.0),
+        ]);
+        right(&mut scene, 0, 500.0, 150.0);
+        let grown = by_id(&scene, 0);
+        assert_eq!(grown.size.y, 350.0);
+        assert!(grown.size.x < 400.0 - PANE_GAP + 0.1);
         assert_no_overlap(&scene);
     }
 
@@ -1478,25 +1547,6 @@ mod tests {
         let before = origins(&scene);
         scene.settle(Focus::Rest);
         assert_eq!(origins(&scene), before);
-    }
-
-    #[test]
-    fn dragging_a_pane_around_leaves_panes_it_never_touches_alone() {
-        let mut scene = crate::seed::scene();
-        let id = scene.panes.iter().find(|p| p.layer == 0).unwrap().id;
-        let others = |s: &Scene| -> Vec<Vec2> {
-            s.panes
-                .iter()
-                .filter(|p| p.id != id)
-                .map(|p| p.origin)
-                .collect()
-        };
-        let before = others(&scene);
-        for step in 1..=20 {
-            scene.pane_mut(id).unwrap().origin = Vec2::new(800.0 + step as f32 * 100.0, -900.0);
-            scene.settle(Focus::Held(id));
-        }
-        assert_eq!(others(&scene), before);
     }
 
     #[test]

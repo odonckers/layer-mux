@@ -15,7 +15,7 @@ use gpui::{
 use markers::{Border, Sprite, Sprites, Target};
 use scene::{
     EdgeMarker, Focus, Grip, LAYER_COUNT, LayerMove, Marker, NEW_PANE, NewPane, Rect, ResizeEdge,
-    Scene, Side, TITLE_BAR, Tone, Vec2, cluster, ease, edge_marker, resized,
+    Scene, Side, TITLE_BAR, Tone, Vec2, cluster, ease, edge_marker,
 };
 
 const MONO: &str = "Menlo";
@@ -627,12 +627,10 @@ impl LayerCanvas {
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
-            let focus = match &self.gesture {
-                Some(Gesture::Move(drag)) => Focus::Released(drag.pane),
-                _ => Focus::Rest,
-            };
-            self.gesture = None;
-            self.scene.settle(focus);
+            // The button came up outside the window: put a moved pane down.
+            if let Some(Gesture::Move(drag)) = self.gesture.take() {
+                self.scene.settle(Focus::Released(drag.pane));
+            }
             cx.notify();
             return;
         }
@@ -656,18 +654,15 @@ impl LayerCanvas {
                 start_size,
                 start_mouse,
             } => {
-                let camera = self.scene.camera.clone();
-                if let Some(pane) = self.scene.pane_mut(*pane) {
-                    let scale = camera.project(pane.z).map_or(1.0, |p| p.scale);
+                let camera = &self.scene.camera;
+                if let Some(p) = self.scene.panes.iter().find(|p| p.id == *pane) {
+                    let scale = camera.project(p.z).map_or(1.0, |p| p.scale);
                     let delta = (screen - *start_mouse) * (1.0 / scale);
-                    (pane.origin, pane.size) = resized(*start_origin, *start_size, *edge, delta);
-                    pane.shown = pane.origin;
+                    let start = (*start_origin, *start_size);
+                    self.scene.resize(*pane, start, *edge, delta);
                 }
             }
             Gesture::Spawn { over, .. } => *over = dock_box,
-        }
-        if let Some(held) = self.active_pane() {
-            self.scene.settle(Focus::Held(held));
         }
         cx.notify();
     }
@@ -682,7 +677,6 @@ impl LayerCanvas {
         let drag = match gesture {
             Gesture::Move(drag) => drag,
             Gesture::Resize { .. } => {
-                self.scene.settle(Focus::Rest);
                 cx.notify();
                 return;
             }
