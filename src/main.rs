@@ -11,7 +11,8 @@ use gpui::{
     WindowBounds, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use scene::{
-    EdgeMarker, LAYER_COUNT, LayerMove, Marker, Rect, Scene, Tone, Vec2, ease, edge_marker,
+    EdgeMarker, LAYER_COUNT, LayerMove, Marker, PANE_EASE, Rect, Scene, Tone, Vec2, ease,
+    edge_marker,
 };
 
 const MONO: &str = "Menlo";
@@ -25,13 +26,20 @@ const DOCK_EASE: f32 = 18.0;
 /// Dragged pane scale near the dock, and over one of its boxes.
 const DOCK_NEAR_SHRINK: f32 = 0.75;
 const DOCK_SHRINK: f32 = 0.35;
+/// An edge bar spans this fraction of its pane's span along the edge.
+const MARKER_LENGTH: f32 = 0.7;
+/// Edge marker opacity at full strength.
+const MARKER_BRIGHTNESS: f32 = 0.55;
 /// Edge markers sit this far inside the window edge.
 const MARKER_INSET: f32 = 6.0;
-/// The cursor starts pulling a peek preview in from this far from a marker.
-const PEEK_RADIUS: f32 = 110.0;
-const PEEK_EASE: f32 = 16.0;
+/// A peek preview pops out once the cursor is this close to a marker.
+const PEEK_RADIUS: f32 = 35.0;
+/// Previews move at the same speed as panes gliding between layers.
+const PEEK_EASE: f32 = PANE_EASE;
 /// Largest a peek preview is drawn.
-const PEEK_MAX: Vec2 = Vec2::new(320.0, 200.0);
+const PEEK_MAX: Vec2 = Vec2::new(200.0, 125.0);
+/// Preview scale at the start of its pop, growing to full as it snaps out.
+const PEEK_POP_FROM: f32 = 0.7;
 /// Space between a fully shown peek preview and the window edge.
 const PEEK_GAP: f32 = 14.0;
 
@@ -397,6 +405,8 @@ impl LayerCanvas {
     }
 
     /// Markers for every pane on the current layer that is leaving or out of view.
+    /// The marker for the nearest pane on the current layer that is leaving
+    /// or out of view, if any.
     fn markers(&self, c: Vec2) -> Vec<OffscreenPane> {
         let view = Rect {
             min: Vec2::new(MARKER_INSET, MARKER_INSET),
@@ -421,6 +431,8 @@ impl LayerCanvas {
                     distance: center.x.hypot(center.y),
                 })
             })
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .into_iter()
             .collect()
     }
 
@@ -430,8 +442,8 @@ impl LayerCanvas {
         let mut moving = false;
         let mut next = HashMap::new();
         for m in markers {
-            let near = (1.0 - m.marker.shape.distance(mouse) / PEEK_RADIUS).clamp(0.0, 1.0);
-            let goal = near * near * (3.0 - 2.0 * near) * m.marker.fade;
+            let near = m.marker.shape.distance(mouse) < PEEK_RADIUS && m.marker.fade > 0.5;
+            let goal = if near { 1.0 } else { 0.0 };
             let mut peek = self.peeks.get(&m.id).copied().unwrap_or(0.0);
             moving |= ease(&mut peek, goal, dt, PEEK_EASE);
             if peek > 0.0 {
@@ -445,13 +457,19 @@ impl LayerCanvas {
     fn render_edge_marker(&self, m: &OffscreenPane, cx: &mut Context<Self>) -> AnyElement {
         const HIT: f32 = 6.0;
         let peek = self.peeks.get(&m.id).copied().unwrap_or(0.0);
-        let alpha =
-            (m.proj.alpha.max(0.3) * (1.2 - m.distance / 3000.0).clamp(0.35, 1.0) * m.marker.fade
-                + 0.4 * peek)
-                .min(1.0);
+        let alpha = (MARKER_BRIGHTNESS
+            * m.proj.alpha.max(0.3)
+            * (1.2 - m.distance / 3000.0).clamp(0.35, 1.0)
+            * m.marker.fade
+            + 0.3 * peek)
+            .min(1.0);
         let thick = (4.0 * m.proj.scale).clamp(2.0, 4.0);
         let (from, to, pad) = match m.marker.shape {
-            EdgeMarker::Bar { from, to, .. } => (from, to, thick / 2.0),
+            EdgeMarker::Bar { from, to, .. } => {
+                let mid = (from + to) * 0.5;
+                let half = (to - from) * (MARKER_LENGTH / 2.0);
+                (mid - half, mid + half, thick / 2.0)
+            }
             EdgeMarker::Dot { at, .. } => (at, at, thick * 0.75),
         };
         let id = m.id;
@@ -496,13 +514,14 @@ impl LayerCanvas {
             .proj
             .scale
             .min(PEEK_MAX.x / pane.size.x)
-            .min(PEEK_MAX.y / pane.size.y);
+            .min(PEEK_MAX.y / pane.size.y)
+            * (PEEK_POP_FROM + (1.0 - PEEK_POP_FROM) * peek);
         let size = pane.size * scale;
         let dir = m.marker.shape.dir();
         let mid = m.marker.shape.midpoint();
         let view_max = c * 2.0 - Vec2::new(MARKER_INSET, MARKER_INSET);
         // How far the preview has slid in from behind the edge, in preview lengths.
-        let depth = -0.6 + peek * 0.6;
+        let depth = -0.3 + peek * 0.3;
         let place = |dir: f32, mid: f32, len: f32, max: f32| {
             if dir > 0.0 {
                 max - PEEK_GAP - len * (1.0 + depth)

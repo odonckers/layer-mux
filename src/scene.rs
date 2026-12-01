@@ -20,7 +20,7 @@ const PINCH_DEADZONE: f32 = 0.04;
 const PINCH_MAX_LEAN: f32 = 0.2;
 /// Ease rates (1/s). The camera snaps faster than panes slide between layers.
 const CAMERA_EASE: f32 = 26.0;
-const PANE_EASE: f32 = 14.0;
+pub const PANE_EASE: f32 = 14.0;
 /// Pan glide when flying to a pane; slower than the layer snap so the trip reads.
 const FLY_EASE: f32 = 9.0;
 
